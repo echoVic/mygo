@@ -63,6 +63,17 @@ tabs.List.Gap(4).Children(func() {
 
 只有本列表自己的标签页能放到它上面。标签页在其他地方松开时（例如拖出窗口边缘，想在新窗口中打开它），它的 `Tab` 上的 `DragMissed` 会报告松开的位置。禁用的标签页不响应点击，也拖不动。
 
+### 标签页放不下时
+
+标签页放不下时，用 `ScrollHorizontal` 包住列表即可横向滚动。指针在条带上时，它的滚动条显示在标签页上方，并接住落在滚动条轨道上的按下，默认是底部 12 DIP：在那里按下会翻一页，拖动拖的是滚动条，而用户本想点的是标签页。给条带一个细的滚动条（就像代码编辑器的标签栏那样），或者用 `Scrollbars(false)` 去掉它，触控板和 Shift 加滚轮仍然可以滚动：
+
+```go
+ui.ScrollHorizontal(c).ScrollbarStyle(ui.ScrollbarStyle{TrackWidth: 3, ThumbWidth: 3}).Children(func() {
+	tabs := ui.TabsBase(c, &app.tab, len(app.files))
+	// Reorder、OnClose 和各个标签页，同上。
+})
+```
+
 见[自定义控件](custom-widgets.md)。
 
 ## 辅助功能

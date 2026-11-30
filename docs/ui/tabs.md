@@ -84,6 +84,23 @@ window's edge to open it in a window of its own, reports where with
 `DragMissed` on its `Tab`. A disabled tab stays where it is, as it takes
 no clicks.
 
+### More tabs than fit
+
+A `ScrollHorizontal` around the list scrolls tabs that do not fit. Its
+scroll bar shows over the tabs while the pointer is over the strip, and
+takes the presses on its track, the bottom 12 DIPs by default: a press
+there scrolls a page, and a drag moves the bar, where the user meant the
+tab. Give the strip a thin bar, as code editors' tab bars have, or none
+with `Scrollbars(false)`, which the touchpad and Shift with the wheel still
+scroll:
+
+```go
+ui.ScrollHorizontal(c).ScrollbarStyle(ui.ScrollbarStyle{TrackWidth: 3, ThumbWidth: 3}).Children(func() {
+	tabs := ui.TabsBase(c, &app.tab, len(app.files))
+	// Reorder, OnClose and the tabs, as above.
+})
+```
+
 See [custom widgets](custom-widgets.md).
 
 ## Accessibility
