@@ -298,6 +298,57 @@ func TestTabsBaseCloseButtonHidden(t *testing.T) {
 	}
 }
 
+// A disabled tab stays where it is: it drags nothing, as it takes no
+// clicks. One disabled as it is dragged moves where it drops, and is not
+// chosen: the tab chosen stays chosen, at its place after the move.
+func TestTabsBaseReorderDisabled(t *testing.T) {
+	names := []string{"One", "Two", "Three", "Four"}
+	tab, changes, disabled := 2, 0, "Two"
+	tt := coreNewTester(func(c *context) {
+		tabs := coreTabsBase(c, &tab, len(names))
+		tabs.Reorder(func(from, to int) { names = moveTab(names, from, to) })
+		tabs.List.Gap(8).Children(func() {
+			for i, name := range names {
+				c.nextKey, c.keySet = name, true
+				tabs.Tab(i).Padding(4, 8).Disabled(name == disabled).Children(func() { coreText(c, name) })
+			}
+		})
+		if tabs.List.Changed() {
+			changes++
+		}
+	}, 600, 200)
+	two, _ := tt.Find("Two")
+	three, _ := tt.Find("Three")
+	drag(tt, two.X+4, two.Y+4, three.X+three.W-2, three.Y+4)
+	tt.Frame()
+	if want := []string{"One", "Two", "Three", "Four"}; !slices.Equal(names, want) || tab != 2 || changes != 0 {
+		t.Fatalf("disabled Two dragged past Three: tabs %v, tab %d, %d changes; want %v, tab 2, none", names, tab, changes, want)
+	}
+
+	// dragDisabling drags name to (x, y), disabling it on the way.
+	dragDisabling := func(name string, x, y float32) {
+		disabled = ""
+		tt.Frame()
+		r, _ := tt.Find(name)
+		tt.Press(r.X+4, r.Y+4)
+		tt.Move(r.X+20, r.Y+4)
+		disabled = name
+		tt.Frame()
+		tt.Move(x, y)
+		tt.Release(x, y)
+		tt.Frame()
+	}
+	dragDisabling("Two", three.X+three.W-2, three.Y+4)
+	if want := []string{"One", "Three", "Two", "Four"}; !slices.Equal(names, want) || tab != 1 || changes != 0 {
+		t.Fatalf("Two, disabled as it was dragged, dropped past Three: tabs %v, tab %d, %d changes; want %v, tab 1 (Three), none", names, tab, changes, want)
+	}
+	three, _ = tt.Find("Three")
+	dragDisabling("Four", three.X+2, three.Y+4)
+	if want := []string{"One", "Four", "Three", "Two"}; !slices.Equal(names, want) || tab != 2 || changes != 0 {
+		t.Fatalf("Four, disabled as it was dragged, dropped before Three: tabs %v, tab %d, %d changes; want %v, tab 2 (Three), none", names, tab, changes, want)
+	}
+}
+
 // A tab let go past the window's edge tells it with DragMissed on its Tab,
 // as to open it in a window of its own, and stays where it was.
 func TestTabsBaseDragMissed(t *testing.T) {

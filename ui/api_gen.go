@@ -9285,7 +9285,8 @@ func (_handle TabsParts) OnClose(fn func(i int)) {
 // Only the list's own tabs drop on it: a value of the app's dropped on
 // List is the app's Drop's, and a tab let go elsewhere, as past the
 // window's edge to tear it out into a window of its own, reports it with
-// DragMissed on its Tab.
+// DragMissed on its Tab. A disabled tab stays where it is; one disabled
+// as it is dragged moves, but is not chosen.
 func (_handle TabsParts) Reorder(fn func(from int, to int)) {
 	_parts := _handle.resolve()
 	if _parts == nil {

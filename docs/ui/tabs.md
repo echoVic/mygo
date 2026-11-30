@@ -81,7 +81,8 @@ tabs.List.Gap(4).Children(func() {
 
 Only the list's own tabs drop on it. A tab let go elsewhere, as past the
 window's edge to open it in a window of its own, reports where with
-`DragMissed` on its `Tab`.
+`DragMissed` on its `Tab`. A disabled tab stays where it is, as it takes
+no clicks.
 
 See [custom widgets](custom-widgets.md).
 

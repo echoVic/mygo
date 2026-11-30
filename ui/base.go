@@ -242,10 +242,12 @@ type tabsParts struct {
 }
 
 // tabDrag is a tab of a tab list being dragged to another place in it
-// (Reorder): the list is told by its choice, the app's.
+// (Reorder): the list is told by its choice, the app's. st is the tab's,
+// which tells whether it is disabled as it drops.
 type tabDrag struct {
 	selected *int
 	from     int
+	st       *state
 }
 
 // tabClose is a tab asked to close (OnClose), which had the focus when
@@ -342,8 +344,15 @@ func (p tabsParts) Tab(i int) *node {
 		}
 	})
 	if p.reorder != nil {
-		sel := p.selected
-		tab.dragFrom(func() any { return &tabDrag{selected: sel, from: i} })
+		sel, st := p.selected, tab.st
+		tab.dragFrom(func() any {
+			if st.flags&flagDisabled != 0 {
+				// Disabled as the last frame showed it, as the input
+				// since takes it: it stays where it is.
+				return nil
+			}
+			return &tabDrag{selected: sel, from: i, st: st}
+		})
 		if tab.Dragging() {
 			// Where the tab was, as it moves with the pointer.
 			tab.Opacity(0.4)
@@ -379,7 +388,8 @@ func (p tabsParts) Tab(i int) *node {
 // Only the list's own tabs drop on it: a value of the app's dropped on
 // List is the app's Drop's, and a tab let go elsewhere, as past the
 // window's edge to tear it out into a window of its own, reports it with
-// DragMissed on its Tab.
+// DragMissed on its Tab. A disabled tab stays where it is; one disabled
+// as it is dragged moves, but is not chosen.
 func (p *tabsParts) Reorder(fn func(from, to int)) {
 	p.reorder = fn
 	if fn == nil {
@@ -410,7 +420,7 @@ func (p *tabsParts) Reorder(fn func(from, to int)) {
 	row, back := p.axis()
 	to, at, after := p.dropAt(x, y, row, back)
 	if dropped {
-		p.move(d.from, to)
+		p.move(d.from, to, d.st.flags&flagDisabled == 0)
 		return
 	}
 	if at == nil {
@@ -505,8 +515,10 @@ func (p *tabsParts) dropAt(x, y float32, row, back bool) (to int, at *state, aft
 	return to, at, after
 }
 
-// move moves tab from before tab to, as Reorder's fn does, and chooses it.
-func (p *tabsParts) move(from, to int) {
+// move moves tab from before tab to, as Reorder's fn does, and chooses it
+// when choose is set. A tab disabled as it was dragged is not: the one
+// chosen stays chosen, at its place after the move.
+func (p *tabsParts) move(from, to int, choose bool) {
 	chosen, at := *p.selected, from
 	if to != from && to != from+1 {
 		p.reorder(from, to)
@@ -516,10 +528,19 @@ func (p *tabsParts) move(from, to int) {
 		}
 		p.c.rt.consumed = true
 	}
-	*p.selected = at
-	if chosen != from {
-		// Another tab is chosen: the one dragged.
-		p.List.st.markChanged()
+	switch {
+	case choose:
+		*p.selected = at
+		if chosen != from {
+			// Another tab is chosen: the one dragged.
+			p.List.st.markChanged()
+		}
+	case chosen == from:
+		*p.selected = at
+	case from < chosen && chosen <= at:
+		*p.selected = chosen - 1
+	case at <= chosen && chosen < from:
+		*p.selected = chosen + 1
 	}
 }
 
