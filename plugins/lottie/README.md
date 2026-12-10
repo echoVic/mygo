@@ -4,8 +4,8 @@
 [MyGo](https://github.com/egoist/mygo) apps of native UI: a subset of
 Lottie JSON whose shape and solid layers and precompositions, with the
 null layers and parents that place them, MyGo draws itself, with
-`ui.Painter` on ui's public API, and plays. It is all Go, with no renderer or native library
-of its own.
+`ui.Painter` on ui's public API, and plays. It is all Go, with no
+renderer or native library of its own.
 
 ```go
 import "github.com/egoist/mygo/plugins/lottie"
@@ -16,7 +16,7 @@ if err != nil {
 }
 player := animation.NewPlayer(lottie.PlayerOptions{Loop: true})
 // Keep player in your view's state, then in the view:
-ui.Box(c).Size(200, 200).Draw(player.Draw)
+lottie.View(player).Label("Saved").Style(s.Width(200), s.Height(200))
 ```
 
 See [the documentation](../../docs/plugins/lottie.md), with the subset

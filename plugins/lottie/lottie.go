@@ -1,6 +1,6 @@
-// Package lottie plays Lottie animations, a small subset of them, in native
-// UI: Load decodes the JSON once, and a Player draws it with ui's painter,
-// sharp at any size, on its own clock.
+// Package lottie plays Lottie animations, a subset of them, in native UI:
+// Load decodes the JSON once, and a Player draws it with ui's painter,
+// sharp at any size, on its own clock. View shows a player as an element.
 //
 //	//go:embed success.json
 //	var data []byte
@@ -11,8 +11,8 @@
 //	}
 //	player := animation.NewPlayer(lottie.PlayerOptions{Loop: true})
 //
-//	// In the view:
-//	ui.Box(c).Size(200, 200).Label("Saved").Draw(player.Draw)
+//	// In a view:
+//	lottie.View(player).Label("Saved").Style(s.Width(200), s.Height(200))
 //
 // The subset is shape layers, of paths, rectangles and ellipses, cut by
 // trim paths, with solid fills and strokes, each painting the shapes
@@ -295,7 +295,7 @@ var (
 )
 
 // parseStyle reads a solid fill or stroke.
-func parseStyle(it *rawShape) (style, error) {
+func parseStyle(it *rawShape) (paintStyle, error) {
 	c, err := parseColor(it.Color, color{A: 1})
 	if err != nil {
 		return nil, fmt.Errorf("color: %w", err)

@@ -5,11 +5,12 @@ in native UI. It renders vector shapes through MyGo's public painter;
 it does not need a JavaScript runtime, an npm package, a native library,
 or registration with `mygo.Use`.
 
-## Load and draw
+## Load and show
 
-Load once, keep one player per view, and draw it in an element's paint
-callback. The player starts automatically. Bounds use DIPs; the
-composition fits inside them with its aspect ratio preserved and is
+Load once, keep one player per place it shows, and show it with
+`lottie.View`, an element. The player starts automatically. The element
+is the composition's size in DIPs unless its style says otherwise; the
+composition fits inside it with its aspect ratio preserved and is
 centered, and nothing it draws shows outside its own rectangle, as in
 other Lottie players. Paths are rasterized at the size they are drawn, so
 a small composition drawn large stays sharp.
@@ -19,6 +20,7 @@ import (
     _ "embed"
 
     "github.com/egoist/mygo/plugins/lottie"
+    s "github.com/egoist/mygo/style"
     "github.com/egoist/mygo/ui"
 )
 
@@ -30,24 +32,34 @@ animation, err := lottie.Load(data)
 if err != nil {
     return err
 }
-player := animation.NewPlayer(lottie.PlayerOptions{Loop: true, Speed: 1})
+player := animation.NewPlayer(lottie.PlayerOptions{Loop: true})
 
-// Inside the view, using that same player:
-ui.Box(c).Size(200, 200).Label("Saved").Draw(player.Draw)
+// In a view, with that same player:
+lottie.View(player).Label("Saved").Style(s.Width(200), s.Height(200))
 ```
+
+Assistive technology sees the element as an image: name it with
+`Label`, and put essential state in text as well.
 
 `Load` owns the decoded data. An animation can be shared by several
 players, each with its own clock. `Width`, `Height`, `FrameRate`, and
 `Duration()` describe the composition. Editing the exported metadata
-does not change playback. Player methods are safe to call concurrently;
-use `Draw` from one view's paint callback and do not retain its painter.
-A zero-value player draws nothing.
+does not change playback. A zero-value player draws nothing.
+
+To draw a player in an element of your own, beside other drawing, call
+its `Draw` from the element's `Draw`, and call the element's `Repaint`
+after changing the player while it is paused:
+
+```go
+ui.Box().Style(s.Width(200), s.Height(200)).Draw(player.Draw)
+```
 
 ## Playback
 
 `NewPlayer()` plays once. `NewPlayer(lottie.PlayerOptions{Loop: true})`
-repeats. `Speed` is a positive multiplier; zero, negative and non-finite
-values use 1. `Duration()` returns composition time, independent of speed.
+repeats, and `Paused: true` starts it paused on its first frame. `Speed`
+is a positive multiplier; zero, negative and non-finite values use 1.
+`Duration()` returns composition time, independent of speed.
 
 | Method | Behavior |
 | --- | --- |
@@ -55,26 +67,28 @@ values use 1. `Duration()` returns composition time, independent of speed.
 | `Pause()` | Hold the last painted position. |
 | `Seek(time.Duration)` | Choose a composition time, clamped between zero and duration. Keep the playing or paused state. |
 | `Reset()` | Seek to zero, keeping the playing or paused state. |
-| `Draw(*ui.Painter, ui.Rect)` | Draw the current frame and request another paint while playback is active. |
+| `Position()` | The composition time it shows. |
+| `Playing()` | Whether it is playing: not paused, and looping or not at its end. |
+| `Draw(*ui.Painter, ui.Rect)` | Draw the current frame and ask for another paint while playback is active. |
 
-After changing a paused or completed player, request a view update so
-its paint callback runs again. For example, in a button handler:
+A player is used on the main thread, as `ui.Timeline` is: control it from
+handlers, and the views that show it paint the change.
 
 ```go
-if ui.Button(c.Key("replay"), "Replay").Clicked() {
+ui.Button("Replay").OnClick(func() {
     player.Reset()
     player.Play()
-    c.Services().Invalidate()
-}
+})
 ```
 
-The clock comes from `Painter.Now()`. No timer or goroutine is started.
-Pause and seek establish a fresh clock anchor at the next paint, so time
-spent paused does not advance the animation. A one-shot player holds the
-last frame and stops requesting frames. With reduced motion enabled,
-a player does not advance and requests no animation frames: it shows the
-first frame, or the one `Seek` or `Reset` chose. Give meaningful
-animations an accessible label and put essential state in text as well.
+The clock comes from `Painter.Now()`. No timer or goroutine is started:
+each frame paints the player again, without running a binding or laying
+anything out, and none is asked for while it is paused, over or out of
+view. Pause and seek establish a fresh clock anchor at the next paint, so
+time spent paused does not advance the animation. A one-shot player holds
+the last frame and stops asking for frames. With reduced motion enabled,
+a player does not advance and asks for no animation frames: it shows the
+first frame, or the one `Seek` or `Reset` chose.
 
 ## Supported JSON
 
@@ -142,7 +156,7 @@ spatial tangents, which has a single curve, as in lottie-web. Colors
 interpolate channel by channel in the JSON color space.
 
 Unsupported features include images, text, masks, mattes, blend modes,
-effects, expressions, 3D, auto-orient, time remapping on layers other
+effects, layer styles (`sy`, such as drop shadows), expressions, 3D, auto-orient, time remapping on layers other
 than precompositions, gradients, repeaters and other shape operators.
 
 A stroke scales with its transforms, unevenly where they scale unevenly,
@@ -167,7 +181,11 @@ the repository's license and uses no third-party artwork.
 
 `go test ./plugins/lottie` uses deterministic `ui.Tester` rendering and
 clock advancement to check pixels, timing, controls, reduced motion and
-validation. Native window behavior and GPU output require a desktop run.
+validation. It also draws six of lottie-ios's sample files (its logo, a
+heart, a pin, a watermelon, a letter of its typeface and a time
+remapping) at 25, 50 and 75 percent and compares each frame with
+lottie-ios's own snapshot of it: at least 99% of the pixels must match.
+Native window behavior and GPU output require a desktop run.
 
 To measure how much of a collection of real files the subset plays, point
 `LOTTIE_CORPUS` at a directory of them:

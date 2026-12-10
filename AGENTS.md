@@ -167,8 +167,9 @@ Windows GUI tests need Windows with the WebView2 Runtime (a GitHub Actions
   ui's public API: keep them as loading-dev draws them in a browser.
   The lottie plugin is Go only too, a subset of Lottie JSON (shape, solid,
   null and precomposition layers) that it plays, drawn with `ui.Painter`
-  on ui's public API: keep `Load` refusing what it would draw wrong, and
-  measure what share of real files loads with `TestCorpus`
+  on ui's public API: keep `Load` refusing what it would draw wrong, its
+  frames matching lottie-ios's snapshots (`TestMatchesReferenceRenders`),
+  and measure what share of real files loads with `TestCorpus`
   (`LOTTIE_CORPUS`).
   The sfsymbols plugin is Go only too: on macOS it rasterizes the system's
   SF Symbols through purego, and elsewhere it has none (`Image` says so).

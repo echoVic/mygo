@@ -2,15 +2,16 @@
 
 纯 Go 的 `plugins/lottie` 包在原生 UI 中播放 Lottie JSON 的一个限定子集。它通过 MyGo 公开的绘制器（painter）渲染矢量形状，不需要 JavaScript 运行时、npm 包或原生库，也不需要用 `mygo.Use` 注册。
 
-## 加载和绘制
+## 加载和显示
 
-只加载一次，每个视图保留一个播放器，在元素的绘制回调中绘制它。播放器会自动开始播放。边界以 DIP 为单位；合成保持宽高比放入边界并居中，绘制的内容不会超出它自己的矩形，与其他 Lottie 播放器一致。路径按绘制时的尺寸光栅化，所以小尺寸的合成放大绘制后依然清晰。
+只加载一次，每个显示它的地方保留一个播放器，用元素 `lottie.View` 显示它。播放器会自动开始播放。除非元素的样式另有设置，元素的尺寸就是合成的尺寸，以 DIP 为单位；合成保持宽高比放入元素并居中，绘制的内容不会超出它自己的矩形，与其他 Lottie 播放器一致。路径按绘制时的尺寸光栅化，所以小尺寸的合成放大绘制后依然清晰。
 
 ```go
 import (
     _ "embed"
 
     "github.com/egoist/mygo/plugins/lottie"
+    s "github.com/egoist/mygo/style"
     "github.com/egoist/mygo/ui"
 )
 
@@ -22,17 +23,25 @@ animation, err := lottie.Load(data)
 if err != nil {
     return err
 }
-player := animation.NewPlayer(lottie.PlayerOptions{Loop: true, Speed: 1})
+player := animation.NewPlayer(lottie.PlayerOptions{Loop: true})
 
-// Inside the view, using that same player:
-ui.Box(c).Size(200, 200).Label("Saved").Draw(player.Draw)
+// In a view, with that same player:
+lottie.View(player).Label("Saved").Style(s.Width(200), s.Height(200))
 ```
 
-`Load` 解码出的数据归它所有。一个动画可以由多个播放器共享，每个播放器有自己的时钟。`Width`、`Height`、`FrameRate` 和 `Duration()` 描述合成，修改这些导出的元数据不会改变播放。播放器的方法可以并发调用；只在一个视图的绘制回调中使用 `Draw`，不要保留它的绘制器。零值播放器什么都不绘制。
+辅助技术把这个元素视为图片：用 `Label` 为它命名，并把关键状态也用文本表达出来。
+
+`Load` 解码出的数据归它所有。一个动画可以由多个播放器共享，每个播放器有自己的时钟。`Width`、`Height`、`FrameRate` 和 `Duration()` 描述合成，修改这些导出的元数据不会改变播放。零值播放器什么都不绘制。
+
+要在自己的元素中、和其他绘制一起绘制播放器，在元素的 `Draw` 中调用它的 `Draw`，并在播放器暂停时改变它之后调用元素的 `Repaint`：
+
+```go
+ui.Box().Style(s.Width(200), s.Height(200)).Draw(player.Draw)
+```
 
 ## 播放
 
-`NewPlayer()` 只播放一次，`NewPlayer(lottie.PlayerOptions{Loop: true})` 循环播放。`Speed` 是一个正的倍数；零、负数和非有限值按 1 处理。`Duration()` 返回合成时间，与速度无关。
+`NewPlayer()` 只播放一次，`NewPlayer(lottie.PlayerOptions{Loop: true})` 循环播放，`Paused: true` 让它从第一帧开始处于暂停状态。`Speed` 是一个正的倍数；零、负数和非有限值按 1 处理。`Duration()` 返回合成时间，与速度无关。
 
 | 方法 | 行为 |
 | --- | --- |
@@ -40,19 +49,20 @@ ui.Box(c).Size(200, 200).Label("Saved").Draw(player.Draw)
 | `Pause()` | 停在最后绘制的位置。 |
 | `Seek(time.Duration)` | 选择一个合成时间，限制在零到时长之间。保持播放或暂停状态。 |
 | `Reset()` | 跳转到零，保持播放或暂停状态。 |
+| `Position()` | 它显示的合成时间。 |
+| `Playing()` | 它是否在播放：没有暂停，并且循环播放或尚未到达结尾。 |
 | `Draw(*ui.Painter, ui.Rect)` | 绘制当前帧，播放进行中时请求下一次绘制。 |
 
-改变暂停或已播完的播放器后，要请求更新视图，让它的绘制回调再次运行。例如在按钮的处理器中：
+播放器和 `ui.Timeline` 一样在主线程上使用：在处理器中控制它，显示它的视图会绘制出变化。
 
 ```go
-if ui.Button(c.Key("replay"), "Replay").Clicked() {
+ui.Button("Replay").OnClick(func() {
     player.Reset()
     player.Play()
-    c.Services().Invalidate()
-}
+})
 ```
 
-时钟来自 `Painter.Now()`，不会启动定时器或 goroutine。暂停和跳转会在下一次绘制时重新确定时钟的起点，所以暂停的时间不会推进动画。单次播放的播放器停在最后一帧，不再请求帧。开启减少动效时，播放器不会推进，也不请求动画帧：它显示第一帧，或 `Seek`、`Reset` 选择的那一帧。为有意义的动画提供辅助功能标签，并把关键状态也用文本表达出来。
+时钟来自 `Painter.Now()`，不会启动定时器或 goroutine：每一帧重新绘制播放器，不运行绑定，也不重新布局；暂停、播完或不在视野内时不请求帧。暂停和跳转会在下一次绘制时重新确定时钟的起点，所以暂停的时间不会推进动画。单次播放的播放器停在最后一帧，不再请求帧。开启减少动效时，播放器不会推进，也不请求动画帧：它显示第一帧，或 `Seek`、`Reset` 选择的那一帧。
 
 ## 支持的 JSON
 
@@ -83,7 +93,7 @@ if ui.Button(c.Key("replay"), "Replay").Clicked() {
 
 一个组只能有一个变换（`tr`），有多个时会被拒绝。2D 点以外的值（旋转、颜色）上的空间切线会被拒绝；沿空间切线运动的关键帧只有一条曲线，所以其上的分量缓动也会被拒绝，与 lottie-web 一致。颜色在 JSON 的颜色空间中逐通道插值。
 
-不支持的功能包括图片、文本、蒙版、轨道遮罩、混合模式、效果、表达式、3D、自动定向、预合成以外图层上的时间重映射、渐变、中继器以及其他形状操作。
+不支持的功能包括图片、文本、蒙版、轨道遮罩、混合模式、效果、图层样式（`sy`，例如投影）、表达式、3D、自动定向、预合成以外图层上的时间重映射、渐变、中继器以及其他形状操作。
 
 描边随它的变换缩放，变换不均匀缩放时描边也不均匀，与 After Effects 一致。
 
@@ -93,7 +103,7 @@ if ui.Button(c.Key("replay"), "Replay").Clicked() {
 
 运行 `go run ./examples/lottie`，可以看到一个原创的内嵌轨道徽章动画，带播放、暂停、重置和跳转控件：徽章上由修剪路径画出的对勾，两者都以一个脉动的空图层为父级；两个点沿空间切线绕轨道运动，它们来自同一个预合成，显示了两次，第二次经过时间伸缩。示例文件采用本仓库的许可证，不含第三方素材。
 
-`go test ./plugins/lottie` 使用确定性的 `ui.Tester` 渲染和时钟推进来检查像素、时间、控件、减少动效和校验。原生窗口的行为和 GPU 输出需要在桌面上运行才能验证。
+`go test ./plugins/lottie` 使用确定性的 `ui.Tester` 渲染和时钟推进来检查像素、时间、控件、减少动效和校验。它还在 25%、50% 和 75% 处绘制 lottie-ios 的六个示例文件（它的标志、一颗心、一个图钉、一个西瓜、它字体中的一个字母和一个时间重映射），并把每一帧与 lottie-ios 自己对它的快照比较：至少 99% 的像素必须一致。原生窗口的行为和 GPU 输出需要在桌面上运行才能验证。
 
 要测量子集能播放一批真实文件中的多少，把 `LOTTIE_CORPUS` 指向存放它们的目录：
 

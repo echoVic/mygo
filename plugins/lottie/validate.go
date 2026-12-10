@@ -169,6 +169,8 @@ func (l *rawLayer) unsupported(ty int) error {
 		return fmt.Errorf("unsupported masks")
 	case present(l.Effects):
 		return fmt.Errorf("unsupported effects")
+	case present(l.Styles):
+		return fmt.Errorf("unsupported layer styles (sy)")
 	case present(l.TimeRemap) && ty != precompLayer:
 		return fmt.Errorf("unsupported time remapping")
 	}
@@ -177,7 +179,7 @@ func (l *rawLayer) unsupported(ty int) error {
 
 // unsupported rejects the controls outside the subset that change where a
 // layer is, and so where its children are, whether it draws or not.
-// What else a layer carries, masks, effects, mattes, changes only how it
+// What else a layer carries, masks, effects, layer styles, mattes, changes only how it
 // draws itself: a layer that only positions others ignores them. A time
 // stretch (sr) changes only what a precomposition shows (see
 // parsePrecomp): on other layers lottie-web and lottie-ios ignore it, as

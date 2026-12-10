@@ -15,6 +15,7 @@ func TestLoadRejectsUnsupportedControls(t *testing.T) {
 		{"auto-orient", `{"ty":4,"ao":1}`},
 		{"mask", `{"ty":4,"masksProperties":[{}]}`},
 		{"effect", `{"ty":4,"ef":[{}]}`},
+		{"layer-style", `{"ty":4,"sy":[{"ty":1}]}`},
 		{"time-remap", `{"ty":4,"tm":{"k":0}}`},
 		{"skew", `{"ty":4,"ks":{"sk":{"k":20}}}`},
 		{"expression", `{"ty":4,"ks":{"r":{"k":0,"x":"time*10"}}}`},

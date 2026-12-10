@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/lottie"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -20,8 +21,8 @@ func TestEmbeddedAnimation(t *testing.T) {
 	player.Pause()
 	render := func(at time.Duration) *image.RGBA {
 		player.Seek(at)
-		return ui.Render(func(c *ui.Context) {
-			ui.Box(c).Size(240, 200).Background(ui.RGB(255, 255, 255)).Draw(player.Draw)
+		return ui.Render(func() {
+			ui.Box().Style(style.Width(240), style.Height(200), style.Background(style.RGB(255, 255, 255))).Draw(player.Draw)
 		}, 240, 200, 1)
 	}
 	start, middle := render(0), render(500*time.Millisecond)
@@ -62,18 +63,25 @@ func TestDemo(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// asks reports whether the window asks for frames of its own: more
+	// than the one Advance ends with, over 100 ms.
+	asks := func() bool {
+		n := tt.Stats().Frames
+		tt.Advance(100 * time.Millisecond)
+		return tt.Stats().Frames > n+1
+	}
 	start := badge()
-	if !tt.FramePending() {
+	if !asks() {
 		t.Fatal("a looping player asks for no frames")
 	}
-	tt.Advance(500 * time.Millisecond)
+	tt.Advance(400 * time.Millisecond)
 	if bytes.Equal(badge().Pix, start.Pix) {
 		t.Fatal("the badge does not move")
 	}
 
 	click("Pause")
 	held := badge()
-	if tt.FramePending() {
+	if asks() {
 		t.Fatal("a paused player asks for frames")
 	}
 	tt.Advance(time.Second)
@@ -86,15 +94,15 @@ func TestDemo(t *testing.T) {
 		t.Fatal("Reset does not show the first frame")
 	}
 	click("Seek 1s")
-	if bytes.Equal(badge().Pix, start.Pix) || tt.FramePending() {
-		t.Fatalf("Seek 1s: moved %v, a frame pending %v; want moved, none", !bytes.Equal(badge().Pix, start.Pix), tt.FramePending())
+	if moved, asked := !bytes.Equal(badge().Pix, start.Pix), asks(); !moved || asked {
+		t.Fatalf("Seek 1s: moved %v, frames asked for %v; want moved, none", moved, asked)
 	}
 
 	click("Play")
-	if !tt.FramePending() {
+	seek := badge()
+	if !asks() {
 		t.Fatal("Play asks for no frames")
 	}
-	seek := badge()
 	tt.Advance(250 * time.Millisecond)
 	if bytes.Equal(badge().Pix, seek.Pix) {
 		t.Fatal("Play does not move the badge")

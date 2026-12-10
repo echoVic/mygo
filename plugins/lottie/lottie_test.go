@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"image"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -167,9 +169,16 @@ func TestDrawAppliesAnimatedLayerTransform(t *testing.T) {
 	}
 }
 
+// renderMu serializes renderAt: ui makes the elements of one view at a
+// time, on one goroutine, so the tests of players drawing on several
+// goroutines take turns to render.
+var renderMu sync.Mutex
+
 func renderAt(anim *Animation, frame float32) *image.RGBA {
-	return ui.Render(func(c *ui.Context) {
-		ui.Box(c).Size(float32(anim.Width), float32(anim.Height)).Background(ui.RGB(255, 255, 255)).Draw(func(p *ui.Painter, r ui.Rect) {
+	renderMu.Lock()
+	defer renderMu.Unlock()
+	return ui.Render(func() {
+		ui.Box().Style(style.Width(float32(anim.Width)), style.Height(float32(anim.Height)), style.Background(style.RGB(255, 255, 255))).Draw(func(p *ui.Painter, r ui.Rect) {
 			anim.drawAt(p, r, frame)
 		})
 	}, anim.Width, anim.Height, 1)
@@ -316,8 +325,8 @@ func TestLoadAcceptsOvershootEasing(t *testing.T) {
 
 // renderBox draws anim at frame into a w×h box on white.
 func renderBox(anim *Animation, w, h int, frame float32) *image.RGBA {
-	return ui.Render(func(c *ui.Context) {
-		ui.Box(c).Size(float32(w), float32(h)).Background(ui.RGB(255, 255, 255)).Draw(func(p *ui.Painter, r ui.Rect) {
+	return ui.Render(func() {
+		ui.Box().Style(style.Width(float32(w)), style.Height(float32(h)), style.Background(style.RGB(255, 255, 255))).Draw(func(p *ui.Painter, r ui.Rect) {
 			anim.drawAt(p, r, frame)
 		})
 	}, w, h, 1)
@@ -367,8 +376,8 @@ func TestDrawClipsToComposition(t *testing.T) {
 func TestDrawStaysSharpWhenScaledUp(t *testing.T) {
 	const circle = `{"ty":"el","p":{"k":[5,5]},"s":{"k":[8,8]}}`
 	direct := func(draw func(p *ui.Painter, path *ui.Path)) int {
-		return edgePixels(ui.Render(func(c *ui.Context) {
-			ui.Box(c).Size(200, 200).Background(ui.RGB(255, 255, 255)).Draw(func(p *ui.Painter, r ui.Rect) {
+		return edgePixels(ui.Render(func() {
+			ui.Box().Style(style.Width(200), style.Height(200), style.Background(style.RGB(255, 255, 255))).Draw(func(p *ui.Painter, r ui.Rect) {
 				var path ui.Path
 				draw(p, &path)
 			})
@@ -381,11 +390,11 @@ func TestDrawStaysSharpWhenScaledUp(t *testing.T) {
 		}
 		return a
 	}
-	fill := direct(func(p *ui.Painter, path *ui.Path) { p.FillPath(path.Circle(100, 100, 80), ui.RGB(255, 0, 0)) })
+	fill := direct(func(p *ui.Painter, path *ui.Path) { p.FillPath(path.Circle(100, 100, 80), style.RGB(255, 0, 0)) })
 	if got := edgePixels(renderBox(load(circle+`,{"ty":"fl","c":{"k":[1,0,0,1]}}`), 200, 200, 0)); got > fill*3/2 {
 		t.Errorf("filled circle 20× its size: %d edge pixels, want about %d", got, fill)
 	}
-	stroke := direct(func(p *ui.Painter, path *ui.Path) { p.StrokePath(path.Circle(100, 100, 80), 20, ui.RGB(255, 0, 0)) })
+	stroke := direct(func(p *ui.Painter, path *ui.Path) { p.StrokePath(path.Circle(100, 100, 80), 20, style.RGB(255, 0, 0)) })
 	if got := edgePixels(renderBox(load(circle+`,{"ty":"st","c":{"k":[1,0,0,1]},"w":{"k":1}}`), 200, 200, 0)); got > stroke*3/2 {
 		t.Errorf("stroked circle 20× its size: %d edge pixels, want about %d", got, stroke)
 	}
@@ -479,18 +488,15 @@ func TestStaticGeometryIsRetained(t *testing.T) {
 	}
 }
 
-// Players of one animation draw it at once on several goroutines: Draw
-// only reads what Load made.
-func TestSharedAnimationDrawsConcurrently(t *testing.T) {
+// Players of one animation share it: drawing it at one frame changes
+// nothing that another frame draws, as Draw only reads what Load made.
+func TestSharedAnimationDrawsAlike(t *testing.T) {
 	a := movingAnimation(t)
 	want := renderAt(a, 10)
-	images := make(chan *image.RGBA)
-	for range 4 {
-		go func() { images <- renderAt(a, 10) }()
-	}
-	for range 4 {
-		if !samePixels(<-images, want) {
-			t.Error("a concurrent Draw drew differently")
+	for _, frame := range []float32{3, 17, 0} {
+		renderAt(a, frame)
+		if !samePixels(renderAt(a, 10), want) {
+			t.Errorf("frame 10 drew differently after frame %v", frame)
 		}
 	}
 }

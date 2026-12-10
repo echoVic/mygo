@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/style"
 )
 
 type point struct{ X, Y float32 }
@@ -467,7 +467,7 @@ func clamp(v, lo, hi float32) float32 {
 
 // ui returns the color, its channels clamped to [0, 1], with its alpha
 // times alpha.
-func (c color) ui(alpha float32) ui.Color {
+func (c color) ui(alpha float32) style.Color {
 	channel := func(v float32) uint8 { return uint8(clamp(v, 0, 1)*255 + 0.5) }
-	return ui.RGBA(channel(c.R), channel(c.G), channel(c.B), clamp(c.A*alpha, 0, 1))
+	return style.RGBA(channel(c.R), channel(c.G), channel(c.B), clamp(c.A*alpha, 0, 1))
 }

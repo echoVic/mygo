@@ -45,7 +45,7 @@ type group struct {
 // style, or a nested group.
 type item struct {
 	geometry int
-	style    style
+	style    paintStyle
 	group    *group
 }
 
@@ -183,8 +183,8 @@ func (g *group) draw(p *ui.Painter, path *ui.Path, d *drawing, parent affine, al
 	}
 }
 
-// style is a group's fill or stroke.
-type style interface {
+// paintStyle is a group's fill or stroke.
+type paintStyle interface {
 	// paint paints the geometry among items, nested groups' too, whose
 	// coordinates m maps into the painter's, with alpha, through path,
 	// which it may reset.
@@ -247,7 +247,7 @@ func (s *stroke) paint(p *ui.Painter, path *ui.Path, items []item, d *drawing, m
 	if !ok {
 		return
 	}
-	p.Transform(rest, 0, 0, func() { p.StrokePath(path, float32(width), c) })
+	p.Transform(rest, func() { p.StrokePath(path, float32(width), c) })
 }
 
 // trace sets path to the outlines of the geometry among items, nested

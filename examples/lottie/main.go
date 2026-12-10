@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/lottie"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -24,30 +25,24 @@ var animationData []byte
 // player's controls.
 type demo struct{ player *lottie.Player }
 
-func (g *demo) view(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Fill().Center().Gap(16).Children(func() {
-		ui.Text(c, "Lottie, drawn by MyGo").FontSize(22).Bold()
-		ui.Box(c).Size(300, 250).Label("An orbiting success badge").Draw(g.player.Draw)
-		ui.Row(c).Gap(8).Children(func() {
-			if ui.Button(c.Key("play"), "Play").Clicked() {
-				g.player.Play()
-				c.Services().Invalidate()
-			}
-			if ui.Button(c.Key("pause"), "Pause").Clicked() {
-				g.player.Pause()
-				c.Services().Invalidate()
-			}
-			if ui.Button(c.Key("reset"), "Reset").Clicked() {
-				g.player.Reset()
-				c.Services().Invalidate()
-			}
-			if ui.Button(c.Key("seek"), "Seek 1s").Clicked() {
-				g.player.Seek(time.Second)
-				c.Services().Invalidate()
-			}
+var (
+	page     = s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(16))
+	title    = s.Of(s.FontSize(22), s.FontWeight(s.Bold))
+	controls = s.Of(s.Direction(s.Horizontal), s.Gap(8))
+	caption  = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+)
+
+func (g *demo) view() {
+	ui.Column().Style(page).Children(func() {
+		ui.Text("Lottie, drawn by MyGo").Style(title)
+		lottie.View(g.player).Label("An orbiting success badge").Style(s.Width(300), s.Height(250))
+		ui.Row().Style(controls).Children(func() {
+			ui.Button("Play").OnClick(g.player.Play)
+			ui.Button("Pause").OnClick(g.player.Pause)
+			ui.Button("Reset").OnClick(g.player.Reset)
+			ui.Button("Seek 1s").OnClick(func() { g.player.Seek(time.Second) })
 		})
-		ui.Text(c, "Original JSON · 2 seconds · looping").FontSize(12).TextColor(t.TextMuted)
+		ui.Text("Original JSON · 2 seconds · looping").Style(caption)
 	})
 }
 

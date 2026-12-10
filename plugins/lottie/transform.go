@@ -169,26 +169,15 @@ func (m affine) maxScale() float64 {
 	return math.Sqrt((sum + math.Sqrt(max(sum*sum-4*det*det, 0))) / 2)
 }
 
-// transform returns m as a painter's transform, which scales, slants,
-// turns, then moves, and reports false if m flattens what it maps to a line
-// or moves it farther than a painter draws (maxDIPs). m's columns must be
-// no longer than 1, as those of a transform that maxScale divided.
-func (m affine) transform() (ui.Transform, bool) {
-	// m = rotation · [[p, q], [0, r]], and that is a skew of a scaling.
-	p := math.Hypot(m.a, m.b)
-	if !(p > 0) || !drawable(m.e) || !drawable(m.f) {
-		return ui.Transform{}, false
+// transform returns m as a painter's transform, and reports false if m
+// flattens what it maps to a line or moves it farther than a painter draws
+// (maxDIPs). m's columns must be no longer than 1, as those of a transform
+// that maxScale divided.
+func (m affine) transform() (ui.Matrix, bool) {
+	if !drawable(m.e) || !drawable(m.f) || !(math.Abs(m.a*m.d-m.b*m.c) >= 1e-6) {
+		return ui.Matrix{}, false
 	}
-	cos, sin := m.a/p, m.b/p
-	q, r := cos*m.c+sin*m.d, cos*m.d-sin*m.c
-	if !(math.Abs(p*r) >= 1e-6) {
-		return ui.Transform{}, false
-	}
-	degrees := func(radians float64) float32 { return float32(radians * 180 / math.Pi) }
-	return ui.Scaling(float32(p), float32(r)).
-		Then(ui.Skewing(degrees(math.Atan(q/r)), 0)).
-		Then(ui.Rotation(degrees(math.Atan2(sin, cos)))).
-		Then(ui.Translation(float32(m.e), float32(m.f))), true
+	return ui.Matrix{A: float32(m.a), B: float32(m.b), C: float32(m.c), D: float32(m.d), X: float32(m.e), Y: float32(m.f)}, true
 }
 
 // maxDIPs bounds the coordinates and widths Draw gives the painter. ui

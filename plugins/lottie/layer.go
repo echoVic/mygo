@@ -96,6 +96,7 @@ type rawLayer struct {
 	Blend       float64         `json:"bm"`
 	Masks       json.RawMessage `json:"masksProperties"`
 	Effects     json.RawMessage `json:"ef"`
+	Styles      json.RawMessage `json:"sy"`
 	// A precomposition's time remapping; see parsePrecomp.
 	TimeRemap json.RawMessage `json:"tm"`
 	// A layer's start time (st) offsets the frames of what a

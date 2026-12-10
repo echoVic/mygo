@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -12,14 +13,16 @@ func movingAnimation(t *testing.T) *Animation {
 	return mustLoad(t, `{"ty":4,"ks":{"p":{"a":1,"k":[{"t":0,"s":[-25,0],"e":[25,0]},{"t":20,"s":[25,0]}]}},"shapes":[`+redRect+`]}`)
 }
 
-func playerTester(p *Player, reduced bool) (*ui.Tester, *int, *ui.Services) {
+// playerTester shows p through View in a 100×80 window on white, and counts
+// the paints of the view.
+func playerTester(p *Player, reduced bool) (*ui.Tester, *int) {
 	calls := new(int)
-	services := new(ui.Services)
-	tester := ui.NewTesterWith(func(c *ui.Context) {
-		*services = c.Services()
-		ui.Box(c).Size(100, 80).Background(ui.RGB(255, 255, 255)).Draw(func(dst *ui.Painter, r ui.Rect) { *calls++; p.Draw(dst, r) })
-	}, 100, 80, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: reduced}})
-	return tester, calls, services
+	tester := ui.NewTesterWith(func() {
+		ui.Box().Style(style.Width(100), style.Height(80), style.Background(style.RGB(255, 255, 255))).Children(func() {
+			View(p).Style(style.Width(100), style.Height(80)).DrawOver(func(*ui.Painter, ui.Rect) { *calls++ })
+		})
+	}, 100, 80, ui.TesterOptions{ReduceMotion: reduced})
+	return tester, calls
 }
 
 func TestPlayerControlsAndCompletion(t *testing.T) {
@@ -27,7 +30,7 @@ func TestPlayerControlsAndCompletion(t *testing.T) {
 	if p.Duration() != 2*time.Second {
 		t.Fatalf("duration = %v", p.Duration())
 	}
-	tester, calls, services := playerTester(p, false)
+	tester, calls := playerTester(p, false)
 	start := inkBounds(tester.Image()).Min.X
 	tester.Advance(500 * time.Millisecond)
 	progressed := inkBounds(tester.Image()).Min.X
@@ -43,32 +46,27 @@ func TestPlayerControlsAndCompletion(t *testing.T) {
 		t.Fatal("paused player kept requesting frames")
 	}
 	p.Play()
-	services.Invalidate()
 	tester.Advance(500 * time.Millisecond)
 	if inkBounds(tester.Image()).Min.X <= progressed {
 		t.Fatal("play did not resume")
 	}
 	p.Pause()
 	p.Seek(1500 * time.Millisecond)
-	services.Invalidate()
 	tester.Advance(20 * time.Millisecond)
 	if x := inkBounds(tester.Image()).Min.X; x < 40 || x > 50 {
 		t.Fatalf("seek x = %d", x)
 	}
 	p.Reset()
-	services.Invalidate()
 	tester.Advance(20 * time.Millisecond)
 	if x := inkBounds(tester.Image()).Min.X; x != start {
 		t.Fatalf("reset x = %d, want %d", x, start)
 	}
 	p.Seek(-time.Second)
-	services.Invalidate()
 	tester.Advance(20 * time.Millisecond)
 	if inkBounds(tester.Image()).Min.X != start {
 		t.Fatal("negative seek did not clamp")
 	}
 	p.Play()
-	services.Invalidate()
 	tester.Advance(3 * time.Second)
 	if x := inkBounds(tester.Image()).Min.X; x < 54 {
 		t.Fatalf("end x = %d", x)
@@ -79,7 +77,6 @@ func TestPlayerControlsAndCompletion(t *testing.T) {
 		t.Fatal("completed player requested frames")
 	}
 	p.Seek(10 * time.Second)
-	services.Invalidate()
 	tester.Advance(20 * time.Millisecond)
 	if inkBounds(tester.Image()).Min.X < 54 {
 		t.Fatal("seek beyond end did not clamp")
@@ -89,7 +86,7 @@ func TestPlayerControlsAndCompletion(t *testing.T) {
 func TestPlayerLoopSpeedAndIndependence(t *testing.T) {
 	anim := movingAnimation(t)
 	p := anim.NewPlayer(PlayerOptions{Loop: true, Speed: 2})
-	tester, calls, _ := playerTester(p, false)
+	tester, calls := playerTester(p, false)
 	tester.Advance(1250 * time.Millisecond)
 	if x := inkBounds(tester.Image()).Min.X; x < 16 || x > 19 {
 		t.Fatalf("loop at 2x x = %d", x)
@@ -101,7 +98,7 @@ func TestPlayerLoopSpeedAndIndependence(t *testing.T) {
 	}
 	other := anim.NewPlayer()
 	other.Pause()
-	second, _, _ := playerTester(other, false)
+	second, _ := playerTester(other, false)
 	if inkBounds(second.Image()).Min.X != 5 {
 		t.Fatal("players share playback state")
 	}
@@ -109,7 +106,7 @@ func TestPlayerLoopSpeedAndIndependence(t *testing.T) {
 
 func TestPlayerInvalidSpeeds(t *testing.T) {
 	for _, speed := range []float32{0, -1, float32(math.NaN()), float32(math.Inf(1))} {
-		tester, _, _ := playerTester(movingAnimation(t).NewPlayer(PlayerOptions{Speed: speed}), false)
+		tester, _ := playerTester(movingAnimation(t).NewPlayer(PlayerOptions{Speed: speed}), false)
 		tester.Advance(500 * time.Millisecond)
 		if x := inkBounds(tester.Image()).Min.X; x < 16 || x > 19 {
 			t.Fatalf("speed %v x = %d", speed, x)
@@ -120,7 +117,7 @@ func TestPlayerInvalidSpeeds(t *testing.T) {
 func TestReduceMotion(t *testing.T) {
 	anim := movingAnimation(t)
 	p := anim.NewPlayer(PlayerOptions{Loop: true})
-	tester, calls, services := playerTester(p, true)
+	tester, calls := playerTester(p, true)
 	if x := inkBounds(tester.Image()).Min.X; x != 5 {
 		t.Fatalf("reduced motion x = %d, want the first frame's 5", x)
 	}
@@ -135,12 +132,11 @@ func TestReduceMotion(t *testing.T) {
 
 	// Seek and Reset still choose the frame shown: a jump is not motion.
 	p.Seek(time.Second)
-	services.Invalidate()
 	tester.Advance(20 * time.Millisecond)
 	paused := anim.NewPlayer()
 	paused.Pause()
 	paused.Seek(time.Second)
-	want, _, _ := playerTester(paused, false)
+	want, _ := playerTester(paused, false)
 	sought := inkBounds(tester.Image())
 	if w := inkBounds(want.Image()); sought != w || sought.Min.X == 5 {
 		t.Fatalf("reduced motion after seek shows %v, want %v", sought, w)
@@ -151,7 +147,6 @@ func TestReduceMotion(t *testing.T) {
 		t.Fatal("reduced motion moved on from the sought frame")
 	}
 	p.Reset()
-	services.Invalidate()
 	tester.Advance(20 * time.Millisecond)
 	if x := inkBounds(tester.Image()).Min.X; x != 5 {
 		t.Fatalf("reduced motion after reset x = %d, want 5", x)
@@ -167,6 +162,6 @@ func TestZeroValuePlayerIsSafe(t *testing.T) {
 	p.Pause()
 	p.Reset()
 	p.Seek(time.Second)
-	tester, _, _ := playerTester(&p, false)
+	tester, _ := playerTester(&p, false)
 	tester.Advance(time.Second)
 }
