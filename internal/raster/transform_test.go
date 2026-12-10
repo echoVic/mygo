@@ -82,9 +82,9 @@ func TestTransformedImageDrawsReleasedPixels(t *testing.T) {
 // TestTransformedFastPathsDrawTheGeneralPixels checks that what the
 // transformed path works out once per operation (the interior a shape
 // covers whole, an image's footprint, a shadow's rows and the box casting
-// it) draws the pixels of the general per-pixel path, byte for byte, under
-// the maps transitions make: subpixel moves, scales, flips, rotations and
-// perspective, through clips.
+// it, and an image's pixels sampled inline) draws the pixels of the
+// general per-pixel path, byte for byte, under the maps transitions make:
+// subpixel moves, scales, flips, rotations and perspective, through clips.
 func TestTransformedFastPathsDrawTheGeneralPixels(t *testing.T) {
 	pix := make([]byte, 4*37*23)
 	for i := range pix {
@@ -99,6 +99,7 @@ func TestTransformedFastPathsDrawTheGeneralPixels(t *testing.T) {
 	ops := map[string]scene.Op{
 		"image":         {Kind: scene.OpImage, Rect: box, Src: scene.Rect{W: 37, H: 23}, Image: img, Opacity: 0.45},
 		"image 1:1":     {Kind: scene.OpImage, Rect: scene.Rect{X: 30, Y: 24, W: 37, H: 23}, Src: scene.Rect{W: 37, H: 23}, Image: img},
+		"image flipped": {Kind: scene.OpImage, Rect: scene.Rect{X: 30, Y: 24, W: 35, H: 21}, Src: scene.Rect{X: 36, Y: 22, W: -35, H: -21}, Image: img, Opacity: 0.6},
 		"image rounded": {Kind: scene.OpImage, Rect: box, Src: scene.Rect{X: 2, Y: 1, W: 30, H: 20}, Image: img, Radii: scene.Uniform(14)},
 		"image cont":    {Kind: scene.OpImage, Rect: box, Src: scene.Rect{W: 37, H: 23}, Image: img, Radii: scene.Uniform(14), Continuous: true},
 		"fill border":   {Kind: scene.OpFill, Rect: box, Color: white, Radii: scene.Uniform(14), Border: scene.Uniform(1.5), BorderColor: ink},
@@ -189,5 +190,41 @@ func BenchmarkTransformed(b *testing.B) {
 				Render(m, s)
 			}
 		})
+	}
+}
+
+// A turned glyph draws the same pixels wherever its mask is in the atlas:
+// a frame's pixels do not depend on what was drawn before it.
+func TestTransformedGlyphsWhereverInTheAtlas(t *testing.T) {
+	const w, h = 12, 13
+	atlas := &scene.Atlas{BPP: 1, W: 1024, H: 64, Pix: make([]byte, 1024*64)}
+	places := [][2]int{{0, 0}, {105, 20}, {359, 0}, {743, 20}, {1012, 51}}
+	for _, at := range places {
+		for y := range h {
+			for x := range w {
+				atlas.Pix[(at[1]+y)*atlas.W+at[0]+x] = byte((x*37 + y*91) % 256)
+			}
+		}
+	}
+	draw := func(at [2]int, degrees float32) *Image {
+		s := &scene.Scene{Width: 64, Height: 64, Clear: scene.Color{R: 255, G: 255, B: 255, A: 255}, MaskAtlas: atlas}
+		s.Glyphs = []scene.Glyph{{X: 26, Y: 25, W: w, H: h, U: uint16(at[0]), V: uint16(at[1]), UW: w, VH: h, Color: scene.Color{R: 37, G: 99, B: 235, A: 255}}}
+		s.Ops = []scene.Op{{Kind: scene.OpGlyphs, Start: 0, End: 1, Transform: scene.Translation(32, 32).Mul(scene.Rotation(degrees)).Mul(scene.Translation(-32, -32))}}
+		img := NewImage(s.Width, s.Height)
+		Render(img, s)
+		return img
+	}
+	for degrees := float32(10); degrees < 90; degrees += 10 {
+		want := draw(places[0], degrees)
+		for _, at := range places[1:] {
+			got := draw(at, degrees)
+			for y := range 64 {
+				for x := range 64 {
+					if g, w := pixel(got, x, y), pixel(want, x, y); g != w {
+						t.Fatalf("turned by %v° with the mask at %v, pixel (%d, %d) is %v, and %v with it at %v", degrees, at, x, y, g, w, places[0])
+					}
+				}
+			}
+		}
 	}
 }
