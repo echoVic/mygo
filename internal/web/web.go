@@ -27,7 +27,7 @@ import (
 	"github.com/egoist/mygo/transfer"
 )
 
-var errUnsupported = errors.New("mygo: browsers do not support this")
+var errUnsupported = platform.Unsupported("mygo: browsers do not support this")
 
 // Backend is the browser backend.
 type Backend struct {
@@ -215,7 +215,7 @@ func (b *Backend) Power() platform.Power           { return power{} }
 func (*Backend) NewTray(string, platform.TrayHandler) (platform.Tray, error) {
 	return nil, errUnsupported
 }
-func (*Backend) RegisterHotkey(int, string, string) error { return errUnsupported }
+func (*Backend) RegisterHotkey(int, string, platform.HotkeyOptions) error { return errUnsupported }
 func (*Backend) UnregisterHotkey(int)                     {}
 func (*Backend) NotificationsSupported() bool             { return false }
 func (*Backend) WebViewAvailable() bool                   { return false }
