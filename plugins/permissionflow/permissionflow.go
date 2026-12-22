@@ -8,10 +8,13 @@
 //	}
 //
 // On macOS, Guide opens the page of System Settings (Privacy & Security)
-// and, on the pages whose list takes apps dragged into it, shows a panel
-// under the window of System Settings, which follows it, with the app to
-// drag into the list, as PermissionFlow does for Swift apps. On Windows,
-// it opens the page of Settings (Privacy & security). Linux and browsers
+// and, on pages where the user can add apps, shows a panel that follows
+// the window. On macOS 27.3 and later it shows the steps beside the window.
+// On earlier versions it holds the app to drag into the list. On Windows,
+// it opens the page of Settings (Privacy & security). On phones, Request is the
+// system's prompt and Guide opens the app's page of the system's settings, for
+// what the user turned down: the camera, the microphone, photos, contacts,
+// notifications and on Android location and Bluetooth. Linux and browsers
 // keep no such permissions for apps, and return errors.ErrUnsupported.
 //
 // Every function is safe to call from any goroutine. OpenSettings and
@@ -37,8 +40,9 @@ type Permission string
 const (
 	// Accessibility lets the app control the computer through the
 	// accessibility API: read other apps' windows, move them, and send
-	// them input. macOS only; macOS 27 names it Device Control and Data
-	// Access.
+	// them input. On macOS 27.3 and later this is System & App Protection
+	// Override. Access to selected apps alone does not count as Granted.
+	// macOS only.
 	Accessibility Permission = "accessibility"
 	// ScreenRecording lets the app capture the screen and its audio.
 	// macOS only: Windows lets desktop apps capture it. macOS reports
@@ -48,8 +52,13 @@ const (
 	// other apps are in front. macOS only.
 	InputMonitoring Permission = "input-monitoring"
 	// FullDiskAccess lets the app read the files that macOS protects, such
-	// as Mail's and Safari's. macOS only. macOS has no API for it: Check
-	// tries to read a protected file.
+	// as Mail's and Safari's: macOS and Android. macOS has no API for it:
+	// Check tries to read a protected file. On Android it is All files
+	// access, to read and write any file of the shared storage
+	// (/sdcard) by its path: from Android 11 a switch in Settings, with no
+	// prompt (Guide opens it), which needs MANAGE_EXTERNAL_STORAGE among
+	// android.permissions; before, the prompt of READ_EXTERNAL_STORAGE and
+	// WRITE_EXTERNAL_STORAGE, which it needs too.
 	FullDiskAccess Permission = "full-disk-access"
 	// AppManagement lets the app update and delete other apps. macOS only,
 	// and Check can't tell.
@@ -81,6 +90,19 @@ const (
 	// MediaAppleMusic lets the app use the user's Apple Music library.
 	// macOS only, and Check can't tell.
 	MediaAppleMusic Permission = "media-apple-music"
+	// Photos lets the app read the user's library of photos: iOS and Android.
+	// The system's picker needs it not (plugins/imagepicker). iOS needs
+	// NSPhotoLibraryUsageDescription in the Info.plist, and Android
+	// READ_MEDIA_IMAGES among android.permissions.
+	Photos Permission = "photos"
+	// Contacts lets the app read the user's contacts: iOS and Android. iOS
+	// needs NSContactsUsageDescription, Android READ_CONTACTS.
+	Contacts Permission = "contacts"
+	// Notifications lets the app show notifications: iOS and Android.
+	Notifications Permission = "notifications"
+	// Location lets the app know where the device is while it is in use:
+	// Android (plugins/location asks on both).
+	Location Permission = "location"
 )
 
 // All returns every permission, in the order of System Settings.
@@ -90,6 +112,11 @@ func All() []Permission {
 		AppManagement, DeveloperTools, Microphone, Camera, Calendars,
 		Reminders, Bluetooth, MediaAppleMusic,
 	}
+}
+
+// OnPhones returns the permissions phones keep.
+func OnPhones() []Permission {
+	return []Permission{Camera, Microphone, Photos, Contacts, Notifications, Location, Bluetooth, Calendars}
 }
 
 var titles = map[Permission]string{
@@ -107,11 +134,22 @@ var titles = map[Permission]string{
 	MediaAppleMusic: "Media & Apple Music",
 }
 
+// phoneTitles names the permissions only phones keep.
+var phoneTitles = map[Permission]string{
+	Photos:        "Photos",
+	Contacts:      "Contacts",
+	Notifications: "Notifications",
+	Location:      "Location",
+}
+
 // Title returns the name of the permission as the system's settings show
 // it, in the language the app shows: "Screen Recording" in English.
 func (p Permission) Title() string {
 	if _, ok := titles[p]; ok {
 		return title(p, localizedTitle(p, i18n.Locale()))
+	}
+	if t, ok := phoneTitles[p]; ok {
+		return t
 	}
 	return string(p)
 }
@@ -151,7 +189,10 @@ func localizedTitle(p Permission, locale string) string {
 func (p Permission) String() string { return string(p) }
 
 func (p Permission) valid() bool {
-	_, ok := titles[p]
+	if _, ok := titles[p]; ok {
+		return true
+	}
+	_, ok := phoneTitles[p]
 	return ok
 }
 
@@ -167,11 +208,14 @@ const (
 	// macOS doesn't tell for Accessibility, Screen Recording and Input
 	// Monitoring, which are Denied until granted.
 	NotDetermined
-	// Denied is when the user, or the administrator, said no: only the
-	// system's settings change it (see OpenSettings and Guide).
+	// Denied is when the user said no: only the system's settings change
+	// it (see OpenSettings and Guide).
 	Denied
 	// Granted is when the app has the permission.
 	Granted
+	// Restricted is when system policy or parental controls deny the
+	// permission and the user cannot change it in system settings.
+	Restricted
 )
 
 func (s Status) String() string {
@@ -182,13 +226,17 @@ func (s Status) String() string {
 		return "denied"
 	case Granted:
 		return "granted"
+	case Restricted:
+		return "restricted"
 	}
 	return "unknown"
 }
 
 // ErrUsageDescription is returned by Request on macOS when the app's
 // Info.plist lacks the description of why it asks, without which macOS
-// would end the app.
+// would end the app. On phones Request returns it when the app doesn't
+// declare the permission (its Info.plist on iOS, android.permissions on
+// Android), and OpenSettings for All files access on Android.
 var ErrUsageDescription = errors.New("permissionflow: the Info.plist lacks the usage description")
 
 // Check reports whether the app has p, without asking the user. It
@@ -220,10 +268,10 @@ func Allowed(p Permission) bool {
 // Developer Tools, Media & Apple Music, and all of them on Windows), it
 // reports what Check does.
 //
-// macOS adds the app to the list of Accessibility, Screen Recording and
-// Input Monitoring when it asks, and opens System Settings itself from
-// its prompt, with the switch off: Request returns before the user turns
-// it on (see Wait).
+// For Accessibility, Screen Recording and Input Monitoring on macOS,
+// Request can return before the user grants access in System Settings
+// (see Wait). Since macOS 27.3 an Accessibility request can put the app
+// in the Recently Requested menu without showing a prompt (see Guide).
 func Request(ctx context.Context, p Permission) (Status, error) {
 	if !p.valid() {
 		return Unknown, fmt.Errorf("permissionflow: unknown permission %q", p)
@@ -231,10 +279,11 @@ func Request(ctx context.Context, p Permission) (Status, error) {
 	return request(ctx, p)
 }
 
-// OpenSettings opens the page of the system's settings where the user
-// gives p: Privacy & Security in System Settings on macOS, Privacy &
-// security in Settings on Windows. It returns errors.ErrUnsupported when
-// the system has no such page.
+// OpenSettings opens the page for p in Privacy & Security on macOS or
+// Privacy & security on Windows. On macOS 27.3 and later, a call for
+// FullDiskAccess opens Privacy & Security, where the user selects Full
+// Disk Access. It returns errors.ErrUnsupported when the system has no
+// such page.
 func OpenSettings(p Permission) error {
 	if !p.valid() {
 		return fmt.Errorf("permissionflow: unknown permission %q", p)
@@ -247,7 +296,8 @@ const pollInterval = 250 * time.Millisecond
 
 // Wait waits until the app has p, and returns Granted, or until ctx is
 // done. It returns at once, with the status, when Check can't tell
-// (Unknown) or returns an error.
+// (Unknown), when system policy restricts p (Restricted), or when Check
+// returns an error.
 func Wait(ctx context.Context, p Permission) (Status, error) {
 	return wait(ctx, func() (Status, error) { return Check(p) }, pollInterval)
 }
@@ -257,7 +307,7 @@ func wait(ctx context.Context, check func() (Status, error), every time.Duration
 	defer t.Stop()
 	for {
 		st, err := check()
-		if err != nil || st == Granted || st == Unknown {
+		if err != nil || st == Granted || st == Unknown || st == Restricted {
 			return st, err
 		}
 		select {
@@ -270,8 +320,8 @@ func wait(ctx context.Context, check func() (Status, error), every time.Duration
 
 // GuideOptions configures Guide.
 type GuideOptions struct {
-	// App is the path of the app the user drags into the list of System
-	// Settings on macOS: the .app bundle the program runs from when it is
+	// App is the path of the app the user adds in System Settings on
+	// macOS: the .app bundle the program runs from when it is
 	// empty, or the program itself when it isn't in one, as with go run
 	// (macOS gives the permission to the app that started it, such as
 	// the terminal, which is the one to drag then).
@@ -286,18 +336,19 @@ type GuideOptions struct {
 //
 // On macOS, for Accessibility, Screen Recording, Input Monitoring, Full
 // Disk Access, App Management, Developer Tools, Bluetooth and Media &
-// Apple Music, whose list takes apps dragged into it, it also shows a
-// panel under the window of System Settings, which follows the window,
-// with the app to drag ("Drag MyApp to the list above to allow
-// Accessibility."). The panel stays out of the way of System Settings:
-// it never takes the focus. One panel shows at a time: another Guide
-// closes the one before, whose Guide returns.
+// Apple Music, a panel follows System Settings without taking focus.
+// On macOS 27.3 and later it shows how to add the app with +. For
+// Accessibility, Guide first requests access for the running app so it
+// can appear under Recently Requested, unless App names another app.
+// The user can drag the app into the file picker. On earlier versions
+// the user drags it directly into the list. Starting another Guide closes
+// the previous panel and returns from its Guide.
 //
-// Guide returns when the app has p (when Check can tell), when the user
-// closes the panel or System Settings, or when ctx is done, with ctx's
-// error. It returns the status of p then, which is Unknown when Check
-// can't tell. On Windows it returns when the app has p or when ctx is
-// done.
+// Guide returns when the app has p (when Check can tell), when p is
+// Restricted, when the user closes the panel or System Settings, or when
+// ctx is done, with ctx's error. It returns the status of p then, which
+// is Unknown when Check can't tell. On Windows it returns when the app
+// has p or when ctx is done.
 func Guide(ctx context.Context, p Permission, opts GuideOptions) (Status, error) {
 	if !p.valid() {
 		return Unknown, fmt.Errorf("permissionflow: unknown permission %q", p)

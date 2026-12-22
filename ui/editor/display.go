@@ -18,16 +18,20 @@ import (
 
 // block is a row of a view that is not a line of its text.
 type block struct {
-	line   int  // the line it is attached to
-	below  bool // below the line, else above it
+	line int // the line it is attached to
+	// For deleted lines (blockDeleted), the lines of the other text it
+	// shows; for spacers and separators, what they stand for; for an
+	// app's (blockApp), its id and its index in view.blocks.
+	from, to int
+	// hunk is the diff hunk the block belongs to; idNum distinguishes
+	// separators and annotations without boxing integers into id.
+	hunk  int
+	idNum int
+	// id holds string headers for blockHeader.
+	id     string
 	height float32
 	kind   blockKind
-	// For deleted lines (blockDeleted), the lines of the other text it
-	// shows; for spacers and separators, what they stand for.
-	from, to int
-	// id identifies an annotation; hunk the diff hunk it belongs to.
-	id   any
-	hunk int
+	below  bool // below the line, else above it
 	// sticky keeps the block when its line is hidden, as the separator
 	// of the lines a diff collapses does.
 	sticky bool
@@ -41,6 +45,7 @@ const (
 	blockSeparator
 	blockAnnotation
 	blockHeader
+	blockApp
 )
 
 // lineSpan is the lines from to to, inclusive.
@@ -64,10 +69,8 @@ type heights struct {
 	wraps      wrapRows
 	wrapsSeen  uint64 // the version of wraps the spans' rows count
 	dirty      bool
-	// src is the last slice of blocks given, which the next is compared
-	// with by identity; scratch sorts them.
-	src     []block
-	srcLen  int
+	// blocks owns a value snapshot: callers may reuse their row buffer.
+	// scratch sorts changed input without reflection or new allocations.
 	scratch []block
 	// styles are the heights of the rows of styled lines, by line, where
 	// they are not lh (LineStyle).
@@ -82,6 +85,7 @@ type wrapRows struct {
 	tree    []int32  // Fenwick tree of the extra rows
 	stale   bool     // the tree needs building
 	known   int      // lines measured
+	nonzero int      // lines with extra > 0
 }
 
 const wrapUnknown = 0xffff
@@ -89,14 +93,14 @@ const wrapUnknown = 0xffff
 func (w *wrapRows) reset(n int, on bool) {
 	w.on = on
 	if !on {
-		w.extra, w.tree = nil, nil
+		w.extra, w.tree, w.nonzero = nil, nil, 0
 		return
 	}
 	w.extra = slices.Grow(w.extra[:0], n)[:n]
 	for i := range w.extra {
 		w.extra[i] = wrapUnknown
 	}
-	w.stale, w.known = true, 0
+	w.stale, w.known, w.nonzero = true, 0, 0
 	w.version++
 }
 
@@ -117,14 +121,23 @@ func (w *wrapRows) set(line, rows int) {
 		return
 	}
 	w.extra[line] = v
-	w.version++
 	if old == wrapUnknown {
 		w.known++
 		old = 0
 	}
+	if old == 0 && v > 0 {
+		w.nonzero++
+	} else if old > 0 && v == 0 {
+		w.nonzero--
+	}
+	delta := int32(v) - int32(old)
+	if delta == 0 {
+		return
+	}
+	w.version++
 	if !w.stale {
 		for i := line + 1; i <= len(w.extra); i += i & -i {
-			w.tree[i] += int32(v) - int32(old)
+			w.tree[i] += delta
 		}
 	}
 }
@@ -134,7 +147,7 @@ func (w *wrapRows) build() {
 	w.tree = slices.Grow(w.tree[:0], n+1)[:n+1]
 	clear(w.tree)
 	for i, e := range w.extra {
-		if e != wrapUnknown {
+		if e != 0 && e != wrapUnknown {
 			w.tree[i+1] += int32(e)
 		}
 	}
@@ -148,7 +161,7 @@ func (w *wrapRows) build() {
 
 // before returns the extra rows of the lines before line.
 func (w *wrapRows) before(line int) int {
-	if !w.on {
+	if !w.on || w.nonzero == 0 {
 		return 0
 	}
 	if w.stale {
@@ -170,7 +183,10 @@ func (w *wrapRows) forget(from, to int) {
 	from, to = max(from, 0), min(to, len(w.extra)-1)
 	changed := false
 	for i := from; i <= to; i++ {
-		if w.extra[i] != wrapUnknown {
+		if e := w.extra[i]; e != wrapUnknown {
+			if e > 0 {
+				w.nonzero--
+			}
 			w.extra[i] = wrapUnknown
 			w.known--
 			changed = true
@@ -193,6 +209,9 @@ func (w *wrapRows) splice(at, removed, added int) {
 	for _, e := range w.extra[at:end] {
 		if e != wrapUnknown {
 			w.known--
+			if e > 0 {
+				w.nonzero--
+			}
 		}
 	}
 	w.extra = slices.Delete(w.extra, at, end)
@@ -219,21 +238,45 @@ func (h *heights) setHidden(spans []lineSpan) {
 	}
 }
 
+// compareBlockPosition orders lines, then blocks above a line before
+// those below it. Blocks at the same position keep their original order.
+func compareBlockPosition(a, b block) int {
+	if a.line != b.line {
+		return a.line - b.line
+	}
+	if a.below == b.below {
+		return 0
+	}
+	if a.below {
+		return 1
+	}
+	return -1
+}
+
+func blocksSorted(blocks []block) bool {
+	for i := 1; i < len(blocks); i++ {
+		if compareBlockPosition(blocks[i-1], blocks[i]) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *heights) setBlocks(blocks []block) {
-	if len(blocks) == len(h.blocks) && (len(blocks) == 0 || &blocks[0] == &h.src[0]) && h.srcLen == len(blocks) {
+	if slices.Equal(h.blocks, blocks) {
 		return
 	}
-	h.src, h.srcLen = blocks, len(blocks)
+	if blocksSorted(blocks) {
+		clear(h.blocks)
+		h.blocks = append(h.blocks[:0], blocks...)
+		h.dirty = true
+		return
+	}
 	sorted := append(h.scratch[:0], blocks...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		a, b := &sorted[i], &sorted[j]
-		if a.line != b.line {
-			return a.line < b.line
-		}
-		return !a.below && b.below
-	})
+	slices.SortStableFunc(sorted, compareBlockPosition)
 	h.scratch = sorted
-	if !slices.EqualFunc(h.blocks, sorted, func(a, b block) bool { return a == b }) {
+	if !slices.Equal(h.blocks, sorted) {
+		clear(h.blocks)
 		h.blocks = append(h.blocks[:0], sorted...)
 		h.dirty = true
 	}
@@ -344,6 +387,23 @@ func (h *heights) lineAt(y float64) int {
 			hi = m - 1
 		}
 	}
+	// Only an app block standing in for hidden lines maps its own
+	// interval to that line. Sticky diff blocks keep the lookup below.
+	if lo+1 < h.n && h.isHidden(lo) && h.top(lo+1) > y {
+		top := h.top(lo)
+		i := sort.Search(len(h.blocks), func(i int) bool { return h.blocks[i].line >= lo })
+		for ; i < len(h.blocks) && h.blocks[i].line == lo; i++ {
+			b := &h.blocks[i]
+			if !b.sticky {
+				continue
+			}
+			bottom := top + float64(b.height)
+			if b.kind == blockApp && y >= top && y < bottom {
+				return lo
+			}
+			top = bottom
+		}
+	}
 	// A hidden line shares its top with the lines after it, up to the
 	// next shown.
 	for lo > 0 && h.isHidden(lo) {
@@ -379,7 +439,21 @@ func (h *heights) blocksOf(line int) (above, below []block) {
 }
 
 func stickyBlocks(bs []block) []block {
-	var out []block
+	n := 0
+	for _, b := range bs {
+		if b.sticky {
+			n++
+		}
+	}
+	if n == len(bs) {
+		return bs
+	}
+	if n == 0 {
+		return nil
+	}
+	// Only mixed blocks need a filtered copy. Never compact in place:
+	// bs belongs to the height snapshot and also serves shown lines.
+	out := make([]block, 0, n)
 	for _, b := range bs {
 		if b.sticky {
 			out = append(out, b)

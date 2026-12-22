@@ -1,8 +1,9 @@
-//go:build linux && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package render
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -30,14 +31,18 @@ var (
 	gstElementSetState     func(el uintptr, state int32) int32
 	gstElementGetBus       func(el uintptr) uintptr
 	gstBusTimedPopFiltered func(bus uintptr, timeout uint64, types uint32) uintptr
+	gstBusPost             func(bus, msg uintptr) int32
+	gstMessageNewCustom    func(kind uint32, src, structure uintptr) uintptr
 	gstMessageParseError   func(msg uintptr, gerr, debug *uintptr)
 	gstMiniObjectUnref     func(obj uintptr)
+	gstMiniObjectCopy      func(obj uintptr) uintptr
 	gstObjectUnref         func(obj uintptr)
 	gstBufferNewAllocate   func(alloc uintptr, size uint, params uintptr) uintptr
 	gstBufferFill          func(buf uintptr, offset uint, src unsafe.Pointer, size uint) uint
 	gstElementFactoryFind  func(name string) uintptr
 	gstAppSrcPushBuffer    func(src, buf uintptr) int32
 	gstAppSrcEndOfStream   func(src uintptr) int32
+	gstAppSrcSetMaxBytes   func(src uintptr, n uint64)
 	gErrorFree             func(err uintptr)
 	gFree                  func(p uintptr)
 )
@@ -47,6 +52,7 @@ const (
 	gstStatePlaying = 4
 	gstMessageEOS   = 1 << 0
 	gstMessageError = 1 << 1
+	gstMessageApp   = 1 << 14 // GST_MESSAGE_APPLICATION
 	gstClockNone    = ^uint64(0)
 	// The offsets of a GstBuffer's PTS and duration, after its
 	// GstMiniObject and pool (GST_BUFFER_PTS, GST_BUFFER_DURATION).
@@ -77,14 +83,18 @@ func loadGStreamer() error {
 		purego.RegisterLibFunc(&gstElementSetState, gst, "gst_element_set_state")
 		purego.RegisterLibFunc(&gstElementGetBus, gst, "gst_element_get_bus")
 		purego.RegisterLibFunc(&gstBusTimedPopFiltered, gst, "gst_bus_timed_pop_filtered")
+		purego.RegisterLibFunc(&gstBusPost, gst, "gst_bus_post")
+		purego.RegisterLibFunc(&gstMessageNewCustom, gst, "gst_message_new_custom")
 		purego.RegisterLibFunc(&gstMessageParseError, gst, "gst_message_parse_error")
 		purego.RegisterLibFunc(&gstMiniObjectUnref, gst, "gst_mini_object_unref")
+		purego.RegisterLibFunc(&gstMiniObjectCopy, gst, "gst_mini_object_copy")
 		purego.RegisterLibFunc(&gstObjectUnref, gst, "gst_object_unref")
 		purego.RegisterLibFunc(&gstBufferNewAllocate, gst, "gst_buffer_new_allocate")
 		purego.RegisterLibFunc(&gstBufferFill, gst, "gst_buffer_fill")
 		purego.RegisterLibFunc(&gstElementFactoryFind, gst, "gst_element_factory_find")
 		purego.RegisterLibFunc(&gstAppSrcPushBuffer, app, "gst_app_src_push_buffer")
 		purego.RegisterLibFunc(&gstAppSrcEndOfStream, app, "gst_app_src_end_of_stream")
+		purego.RegisterLibFunc(&gstAppSrcSetMaxBytes, app, "gst_app_src_set_max_bytes")
 		purego.RegisterLibFunc(&gErrorFree, glib, "g_error_free")
 		purego.RegisterLibFunc(&gFree, glib, "g_free")
 		gstInit(0, 0)
@@ -134,11 +144,22 @@ var gstEncoders = map[Codec][]gstEncoder{
 		{"vah265enc", "vah265enc bitrate=%k key-int-max=%g", "NV12", "h265parse"},
 		{"vaapih265enc", "vaapih265enc bitrate=%k keyframe-period=%g", "NV12", "h265parse"},
 		{"nvh265enc", "nvh265enc bitrate=%k gop-size=%g", "NV12", "h265parse"},
-		{"x265enc", "x265enc bitrate=%k key-int-max=%g speed-preset=medium", "I420", "h265parse"},
+		// One frame thread: with more, x265 (4.1, and its master) now and
+		// then never finishes a video. RateControl::rateControlEnd can
+		// miss being woken by the flush that says no more frames come,
+		// and one thread alone never waits there. Each frame's rows are
+		// still encoded in parallel.
+		{"x265enc", "x265enc bitrate=%k key-int-max=%g speed-preset=medium option-string=frame-threads=1", "I420", "h265parse"},
 	},
 	VP9: {
 		{"vavp9enc", "vavp9enc bitrate=%k key-int-max=%g", "NV12", ""},
 		{"vp9enc", "vp9enc target-bitrate=%b keyframe-max-dist=%g end-usage=vbr deadline=1 cpu-used=4 row-mt=true", "I420", ""},
+	},
+	ProRes: {
+		{"avenc_prores_ks", "avenc_prores_ks profile=hq", "I422_10LE", ""},
+	},
+	ProRes4444: {
+		{"avenc_prores_ks", "avenc_prores_ks profile=4444", "A444_10LE", ""},
 	},
 }
 
@@ -193,8 +214,16 @@ func busError(bus uintptr, timeout uint64) error {
 	if msg == 0 {
 		return nil
 	}
+	return messageError(msg)
+}
+
+func messageType(msg uintptr) uint32 { return *(*uint32)(unsafe.Add(cptr(msg), 64)) }
+
+// messageError returns the error msg says, nil for a message of another
+// type, and frees msg.
+func messageError(msg uintptr) error {
 	defer gstMiniObjectUnref(msg)
-	if *(*uint32)(unsafe.Add(cptr(msg), 64)) != gstMessageError {
+	if messageType(msg) != gstMessageError {
 		return nil
 	}
 	var gerr, debug uintptr
@@ -234,21 +263,29 @@ func probe(e gstEncoder, w, h int) error {
 
 // gstSink writes a video with a GStreamer pipeline.
 type gstSink struct {
+	ctx          context.Context
 	spec         videoSpec
 	pipe, bus    uintptr
 	video, audio uintptr
 	sound        sync.WaitGroup
 	soundErr     error
-	n            int64
-	stop         sync.Once
+	// n is the number of the next frame from the first, counting those
+	// held (hold).
+	n int64
+	// pending is the buffer of the last frame, not pushed until the next
+	// that shows something else, or the end, gives its duration; at is
+	// its number.
+	pending uintptr
+	at      int64
+	buf     []byte // straight BGRA when spec.alpha is set
+	stop    sync.Once
+	// unwatch ends what watch began.
+	unwatch func()
 }
 
-func newVideoSink(spec videoSpec, _ drawer) (sink, error) {
+func newVideoSink(ctx context.Context, spec videoSpec, _ drawer) (sink, error) {
 	if err := loadGStreamer(); err != nil {
 		return nil, err
-	}
-	if spec.codec == ProRes || spec.codec == ProRes4444 {
-		return nil, fmt.Errorf("render: %w: GStreamer has no %v encoder: encode it with Options{Encoder: render.FFmpeg}", errors.ErrUnsupported, spec.codec)
 	}
 	var enc *gstEncoder
 	var tried []string
@@ -294,7 +331,7 @@ func newVideoSink(spec videoSpec, _ drawer) (sink, error) {
 		desc += " appsrc name=audio format=time block=true max-bytes=192000 caps=\"audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved\"" +
 			" ! audioconvert ! " + aenc + " ! queue ! mux."
 	}
-	s := &gstSink{spec: spec}
+	s := &gstSink{ctx: ctx, spec: spec}
 	var gerr uintptr
 	s.pipe = gstParseLaunch(desc, &gerr)
 	if s.pipe == 0 || gerr != 0 {
@@ -317,11 +354,47 @@ func newVideoSink(spec videoSpec, _ drawer) (sink, error) {
 		}
 		return nil, fmt.Errorf("render: GStreamer: %w", err)
 	}
+	s.watch()
 	if s.audio != 0 {
 		s.sound.Add(1)
 		go s.pushSound()
 	}
 	return s, nil
+}
+
+// watch has the end of ctx wake whatever waits for the pipeline, which
+// may never get there: a push of a frame, as its appsrc is full no more,
+// and end, with a message of ours. The pipeline itself is stopped by free.
+func (s *gstSink) watch() {
+	woken := make(chan struct{})
+	stop := context.AfterFunc(s.ctx, func() {
+		defer close(woken)
+		gstAppSrcSetMaxBytes(s.video, 0) // no limit
+		gstBusPost(s.bus, gstMessageNewCustom(gstMessageApp, 0, 0))
+	})
+	s.unwatch = func() {
+		if !stop() {
+			<-woken
+		}
+	}
+}
+
+// end waits for the pipeline to write all it was given, and returns its
+// error, or ctx's when that ends first.
+func (s *gstSink) end() error {
+	// A busError since ctx's end took watch's message off the bus.
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	msg := gstBusTimedPopFiltered(s.bus, gstClockNone, gstMessageEOS|gstMessageError|gstMessageApp)
+	if messageType(msg) == gstMessageApp {
+		gstMiniObjectUnref(msg)
+		return s.ctx.Err()
+	}
+	if err := messageError(msg); err != nil {
+		return fmt.Errorf("render: GStreamer: %w", err)
+	}
+	return nil
 }
 
 // quote quotes a value of gst_parse_launch's.
@@ -331,11 +404,21 @@ func quote(s string) string {
 
 // push gives an appsrc a buffer of data at pts for duration, in ns.
 func push(src uintptr, data unsafe.Pointer, size int, pts, duration int64) int32 {
+	return gstAppSrcPushBuffer(src, newBuffer(data, size, pts, duration)) // takes the buffer
+}
+
+// newBuffer returns a buffer of data at pts for duration, in ns.
+func newBuffer(data unsafe.Pointer, size int, pts, duration int64) uintptr {
 	buf := gstBufferNewAllocate(0, uint(size), 0)
 	gstBufferFill(buf, 0, data, uint(size))
+	setTimes(buf, pts, duration)
+	return buf
+}
+
+// setTimes sets the time of buf, and its duration, in ns.
+func setTimes(buf uintptr, pts, duration int64) {
 	*(*int64)(unsafe.Add(cptr(buf), gstBufferPTSOffset)) = pts
 	*(*int64)(unsafe.Add(cptr(buf), gstBufferDurationOffset)) = duration
-	return gstAppSrcPushBuffer(src, buf) // takes the buffer
 }
 
 // pushSound gives the pipeline the sound track, on a goroutine of its own:
@@ -359,11 +442,43 @@ func (s *gstSink) pushSound() {
 	gstAppSrcEndOfStream(s.audio)
 }
 
+// time returns the time of frame n from the first, in ns.
+func (s *gstSink) time(n int64) int64 { return n * s.spec.den * 1_000_000_000 / s.spec.num }
+
 func (s *gstSink) frame(_ int, pix []byte) error {
-	pts := s.n * s.spec.den * 1_000_000_000 / s.spec.num
-	next := (s.n + 1) * s.spec.den * 1_000_000_000 / s.spec.num
+	if s.spec.alpha {
+		// GStreamer's BGRA is straight alpha.
+		if len(s.buf) < len(pix) {
+			s.buf = make([]byte, len(pix))
+		}
+		unpremultiplyBGRA(s.buf, pix)
+		pix = s.buf[:len(pix)]
+	}
+	buf := newBuffer(unsafe.Pointer(&pix[0]), len(pix), s.time(s.n), s.time(s.n+1)-s.time(s.n))
+	if err := s.flush(s.n); err != nil {
+		gstMiniObjectUnref(buf)
+		return err
+	}
+	s.pending, s.at = buf, s.n
 	s.n++
-	if r := push(s.video, unsafe.Pointer(&pix[0]), len(pix), pts, next-pts); r != 0 {
+	return nil
+}
+
+// hold shows the frame before for the time of one more.
+func (s *gstSink) hold(int) error {
+	s.n++
+	return nil
+}
+
+// flush pushes the pending frame, which lasts to frame to.
+func (s *gstSink) flush(to int64) error {
+	if s.pending == 0 {
+		return nil
+	}
+	buf := s.pending
+	s.pending = 0
+	setTimes(buf, s.time(s.at), s.time(to)-s.time(s.at))
+	if r := gstAppSrcPushBuffer(s.video, buf); r != 0 { // takes the buffer
 		if err := busError(s.bus, 0); err != nil {
 			return fmt.Errorf("render: GStreamer: %w", err)
 		}
@@ -376,8 +491,24 @@ func (s *gstSink) frame(_ int, pix []byte) error {
 }
 
 func (s *gstSink) close() error {
+	// The frames held at the end are pushed, as copies sharing the last
+	// frame's memory: the muxer ends the video where the sample decoded
+	// last ends, which an encoder reordering frames (B-frames) makes
+	// another than the last frame shown, so a frame again at the time of
+	// the last would not lengthen it.
+	for s.pending != 0 && s.at < s.n-1 {
+		next := gstMiniObjectCopy(s.pending)
+		if err := s.flush(s.at + 1); err != nil {
+			gstMiniObjectUnref(next)
+			return err
+		}
+		s.pending, s.at = next, s.at+1
+	}
+	if err := s.flush(s.n); err != nil {
+		return err
+	}
 	gstAppSrcEndOfStream(s.video)
-	err := busError(s.bus, gstClockNone)
+	err := s.end()
 	if err != nil {
 		// The muxer takes no more: stopping the pipeline flushes the
 		// sound's appsrc, whose push may be blocked.
@@ -388,21 +519,25 @@ func (s *gstSink) close() error {
 		err = s.soundErr
 	}
 	s.free()
-	if err != nil {
-		return fmt.Errorf("render: GStreamer: %w", err)
-	}
-	return nil
+	return err
 }
 
 func (s *gstSink) abort() { s.free() }
 
 func (s *gstSink) free() {
 	s.stop.Do(func() {
+		if s.unwatch != nil {
+			s.unwatch()
+		}
 		if s.pipe != 0 {
 			// Stopping flushes the appsrcs: a push blocked returns.
 			gstElementSetState(s.pipe, gstStateNull)
 		}
 		s.sound.Wait()
+		if s.pending != 0 {
+			gstMiniObjectUnref(s.pending)
+			s.pending = 0
+		}
 		for _, o := range []uintptr{s.video, s.audio, s.bus, s.pipe} {
 			if o != 0 {
 				gstObjectUnref(o)

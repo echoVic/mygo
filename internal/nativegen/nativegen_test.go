@@ -51,12 +51,12 @@ func TestModuleUsingAnother(t *testing.T) {
 		t.Fatalf("deps %v", m.Deps)
 	}
 	swift := string(GenerateSwift(m))
-	for _, want := range []string{"import Language\n", "a: any Language.Analyzer", "public protocol Map: NSView"} {
+	for _, want := range []string{"import Language\n", "a: any Language.Analyzer", "public protocol Map: NativeView"} {
 		if !strings.Contains(swift, want) {
 			t.Errorf("the Swift lacks %q", want)
 		}
 	}
-	src, err := GenerateGo(m, nil, "")
+	src, err := GenerateGo(m, nil, SwiftPlatforms{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestExampleUpToDate(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, _ := Load(example)
-	src, err := GenerateGo(m, ModuleLangs(m.Dir), MinMacOS(m.Dir))
+	src, err := GenerateGo(m, ModuleLangs(m.Dir), SwiftPlatformsOf(m.Dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +200,13 @@ func TestScaffoldBuildsRustZig(t *testing.T) {
 			t.Logf("no %s", tool)
 			continue
 		}
+		if lang == "zig" && runtime.GOOS == "windows" && runtime.GOARCH == "arm64" {
+			// Zig 0.16's aarch64 build crashes there, and its x86_64 one,
+			// emulated, now and then never exits. Building for x86_64 as
+			// it does, it checks only what Windows on x86_64 does.
+			t.Log("no Zig that runs reliably on Windows on ARM")
+			continue
+		}
 		for _, src := range []string{"", string(clash)} {
 			dir := filepath.Join(t.TempDir(), "greeting")
 			if err := Scaffold(dir, "greeting", nil); err != nil {
@@ -272,5 +279,105 @@ func TestNamesDontClash(t *testing.T) {
 	out, err = exec.Command("swift", "build", "--package-path", filepath.Join(dir, "swift")).CombinedOutput()
 	if err != nil {
 		t.Fatalf("swift build: %v\n%s", err, out)
+	}
+}
+
+func TestKotlinNames(t *testing.T) {
+	for in, want := range map[string]string{
+		"github.com/acme/go-battery":                                "com.github.acme.go_battery",
+		"github.com/egoist/mygo/native/x":                           "com.github.egoist.mygo.native_.x",
+		"example.com/2d/package":                                    "com.example._2d.package_",
+		"local/Mixed.Case":                                          "local.mixed_case",
+		"github.com/egoist/mygo/plugins/sqlite/internal/sqlitecore": "com.github.egoist.mygo.plugins.sqlite.internal.sqlitecore",
+	} {
+		if got := KotlinPackage(in); got != want {
+			t.Errorf("KotlinPackage(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := kotlinIdent("object"); got != "`object`" {
+		t.Errorf("kotlinIdent = %q", got)
+	}
+}
+
+// TestKotlinUpToDate checks the committed Kotlin of the modules that have
+// it, which no test compiles here: CI builds it into an app.
+func TestKotlinUpToDate(t *testing.T) {
+	for _, dir := range []string{"../../native/internal/roundtrip", "../../plugins/sqlite/internal/sqlitecore"} {
+		m, err := Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := GenerateKotlin(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		have, err := os.ReadFile(filepath.Join(KotlinDir(m), KotlinFile(m)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(have) != string(want) {
+			t.Errorf("%s: the generated Kotlin is out of date: run go run ./cmd/mygo native check %s", dir, dir)
+		}
+		if !strings.Contains(string(want), "package "+KotlinPackage(m.ImportPath)+"\n") || !strings.Contains(string(want), "object MygoModule") {
+			t.Errorf("%s: the Kotlin is not in its package, or has no MygoModule", dir)
+		}
+	}
+}
+
+func TestIsModuleCRLF(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "demo")
+	if err := Scaffold(dir, "demo", []string{"rust"}); err != nil {
+		t.Fatal(err)
+	}
+	gen := filepath.Join(dir, GeneratedGo("demo"))
+	data, err := os.ReadFile(gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlf := strings.ReplaceAll(string(data), "\n", "\r\n")
+	if err := os.WriteFile(gen, []byte(crlf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !IsModule(dir) {
+		t.Fatal("IsModule returned false for CRLF-encoded generated Go file")
+	}
+	if _, err := Load(dir); err != nil {
+		t.Fatalf("Load failed for CRLF-encoded generated Go file: %v", err)
+	}
+	stale, err := Stale(dir)
+	if err != nil {
+		t.Fatalf("Stale failed for CRLF-encoded generated Go file: %v", err)
+	}
+	if len(stale) != 0 {
+		t.Fatalf("Stale reported %v for CRLF-encoded generated Go file", stale)
+	}
+}
+
+// An asynchronous method that returns an object hands a result that comes
+// once its context is done to native.Drop, which closes it, rather than
+// losing it with the object open; one returning values that copy has
+// nothing to close.
+func TestLateObjectsClose(t *testing.T) {
+	m, err := Load("testdata/clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := GenerateGo(m, nil, SwiftPlatforms{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := func(name string) string {
+		s := string(src)
+		i := strings.Index(s, ") "+name+"(")
+		if i < 0 {
+			t.Fatalf("no method %s in:\n%s", name, s)
+		}
+		return s[i : i+strings.Index(s[i:], "\n}\n")]
+	}
+	if d := body("D"); !strings.Contains(d, "CallContextLate(") || !strings.Contains(d, "_native.Drop(_wrapB(_d.Uint()))") {
+		t.Errorf("D, which returns an object, closes none that comes late:\n%s", d)
+	}
+	if g := body("G"); strings.Contains(g, "CallContextLate(") {
+		t.Errorf("G, which returns no object, reads a late result:\n%s", g)
 	}
 }

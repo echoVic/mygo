@@ -75,7 +75,11 @@ func portable(m *Module, lang string) error {
 			return
 		}
 		switch t.Kind {
-		case Window, View, Texture:
+		case Window, View:
+			if lang != "Kotlin" {
+				problems = append(problems, fmt.Sprintf("%s uses %s, which only Swift and Kotlin implement", where, t.Go))
+			}
+		case Texture:
 			problems = append(problems, fmt.Sprintf("%s uses %s, which only Swift implements", where, t.Go))
 		case InterfaceType:
 			if t.Pkg != nil {
@@ -99,8 +103,8 @@ func portable(m *Module, lang string) error {
 		noBuffer(t.Elem, where)
 	}
 	for _, it := range m.Interfaces {
-		if it.View {
-			problems = append(problems, fmt.Sprintf("%s is a view, which only Swift implements", it.Name))
+		if it.View && lang != "Kotlin" {
+			problems = append(problems, fmt.Sprintf("%s is a view, which only Swift and Kotlin implement", it.Name))
 		}
 		for _, me := range it.Methods {
 			where := it.Name + "." + me.Name
@@ -613,9 +617,10 @@ func (g *rustGen) entry(it *Interface, m *Method) {
 	}
 	g.p("\n#[no_mangle]\npub unsafe extern \"C\" fn %s(obj: u64, args: *const u8, n: usize, call: u64) -> *mut u8 {\n", g.sym(name))
 	stmts, vals := g.readArgs(m.Params)
-	prelude := fmt.Sprintf("        let _o = obj_%s(obj)?;\n", snake(it.Name))
+	var prelude strings.Builder
+	fmt.Fprintf(&prelude, "        let _o = obj_%s(obj)?;\n", snake(it.Name))
 	for _, s := range stmts {
-		prelude += "        " + s + "\n"
+		prelude.WriteString("        " + s + "\n")
 	}
 	args := strings.Join(vals, ", ")
 	call := "_o." + rustIdent(m.Name) + "("
@@ -632,7 +637,7 @@ func (g *rustGen) entry(it *Interface, m *Method) {
 		if m.Stream == 1 {
 			make = "Box::new(" + call + ".map(Ok))"
 		}
-		g.p("    start(|| {\n%s        stream(call, move |_ctx| %s, |_w, _r| { %s });\n        Ok(())\n    })\n}\n", prelude, make, g.write(ref{m.Result, g.m}, "_w", "_r"))
+		g.p("    start(|| {\n%s        stream(call, move |_ctx| %s, |_w, _r| { %s });\n        Ok(())\n    })\n}\n", prelude.String(), make, g.write(ref{m.Result, g.m}, "_w", "_r"))
 		return
 	case m.Async():
 		q := ""
@@ -643,14 +648,14 @@ func (g *rustGen) entry(it *Interface, m *Method) {
 		if m.Result != nil {
 			body = "let _r = " + call + q + ";\n            " + g.write(ref{m.Result, g.m}, "_w", "&_r")
 		}
-		g.p("    start(|| {\n%s        task(call, move |_ctx, _w| {\n            %s\n            Ok(())\n        });\n        Ok(())\n    })\n}\n", prelude, body)
+		g.p("    start(|| {\n%s        task(call, move |_ctx, _w| {\n            %s\n            Ok(())\n        });\n        Ok(())\n    })\n}\n", prelude.String(), body)
 		return
 	}
 	q := ""
 	if m.Err {
 		q = "?"
 	}
-	g.p("    run(|_w| {\n%s", prelude)
+	g.p("    run(|_w| {\n%s", prelude.String())
 	switch {
 	case m.Closer:
 		g.p("        let _r = %s;\n        _w.u64(retain(Obj::Closer(Arc::from(_r))));\n", call)

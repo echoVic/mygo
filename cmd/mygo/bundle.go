@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -58,6 +59,9 @@ func writeBundle(c *Config, dir, bin string, icns []byte, car *assetCatalog, res
 		return "", err
 	}
 	if err := installNative(c, app); err != nil {
+		return "", err
+	}
+	if err := embedMacOSExtensions(c, contents); err != nil {
 		return "", err
 	}
 	langs, err := c.languages()
@@ -308,13 +312,11 @@ func infoPlist(c *Config, executable, icon, iconName string) []byte {
 		d["CFBundleURLTypes"] = []any{map[string]any{"CFBundleURLName": c.Identifier, "CFBundleURLSchemes": schemes}}
 	}
 	if c.native != nil {
-		for k, v := range c.native.info {
-			d[k] = v // the native modules' keys
-		}
+		// the native modules' keys
+		maps.Copy(d, c.native.info)
 	}
-	for k, v := range c.MacOS.InfoPlist {
-		d[k] = v // the app's own keys win
-	}
+	// the app's own keys win
+	maps.Copy(d, c.MacOS.InfoPlist)
 	var b bytes.Buffer
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -346,6 +348,12 @@ func writePlistValue(b *bytes.Buffer, v any, indent string) {
 			writePlistValue(b, v[k], indent+"\t")
 		}
 		b.WriteString(indent + "</dict>\n")
+	case []string:
+		b.WriteString(indent + "<array>\n")
+		for _, x := range v {
+			fmt.Fprintf(b, "%s\t<string>%s</string>\n", indent, esc(x))
+		}
+		b.WriteString(indent + "</array>\n")
 	case []any:
 		b.WriteString(indent + "<array>\n")
 		for _, x := range v {
@@ -373,11 +381,16 @@ func writePlistValue(b *bytes.Buffer, v any, indent string) {
 	}
 }
 
-// codesignArgs returns the codesign arguments that sign path. Real
-// identities get the hardened runtime and a secure timestamp in production,
-// which notarization requires.
-func codesignArgs(path, identity, entitlements string, production bool) []string {
-	args := []string{"--force", "--deep", "--sign", identity}
+// codesignArgs returns the codesign arguments that sign path, and with
+// deep the code nested in it with the same options. Real identities get the
+// hardened runtime and a secure timestamp in production, which
+// notarization requires.
+func codesignArgs(path, identity, entitlements string, production, deep bool) []string {
+	args := []string{"--force"}
+	if deep {
+		args = append(args, "--deep")
+	}
+	args = append(args, "--sign", identity)
 	if production && identity != "-" {
 		args = append(args, "--options", "runtime", "--timestamp")
 	}
@@ -389,9 +402,9 @@ func codesignArgs(path, identity, entitlements string, production bool) []string
 
 var errProfileAdHoc = errors.New("macos.provisioningProfile needs a signing identity, not ad-hoc signing: set macos.signingIdentity or pass -sign")
 
-// codesign signs a bundle, and the code among its resources. Signing needs
-// macOS: elsewhere only the executable's ad-hoc signature from the Go linker
-// remains.
+// codesign signs a bundle, the code among its resources and its app
+// extensions. Signing needs macOS: elsewhere only the executable's ad-hoc
+// signature from the Go linker remains.
 func codesign(c *Config, path, identity string, production bool) error {
 	if c.MacOS.ProvisioningProfile != "" && identity == "-" {
 		if production {
@@ -415,12 +428,43 @@ func codesign(c *Config, path, identity string, production bool) error {
 	if entitlements != "" && c.native != nil && len(c.native.entitlements) > 0 {
 		defer os.Remove(entitlements)
 	}
-	out, err := signCode(filepath.Base(path), identity, codesignArgs(path, identity, entitlements, production)...)
+	calls, err := appCodesigning(path, identity, entitlements, production)
 	if err != nil {
-		return fmt.Errorf("codesign %s: %v\n%s", filepath.Base(path), err, out)
+		return err
+	}
+	for _, args := range calls {
+		name := filepath.Base(args[len(args)-1])
+		if out, err := signCode(name, identity, args...); err != nil {
+			return fmt.Errorf("codesign %s: %v\n%s", name, err, out)
+		}
 	}
 	return nil
 }
+
+// signApp signs the bundle of a build: with macos.signCommand when there
+// is one, on any system, else with codesign, which needs macOS.
+func signApp(c *Config, app, identity string) error {
+	name := filepath.Base(app)
+	if c.MacOS.SignCommand != "" {
+		t := con.start("Signing " + name)
+		return t.end(runSignCommand(c, "macos.signCommand", c.MacOS.SignCommand, app), "Signed "+name)
+	}
+	var t *task
+	if runtime.GOOS == "darwin" {
+		t = con.start("Signing " + name)
+	}
+	return t.end(codesign(c, app, identity, true), "Signed "+name)
+}
+
+// leavesAppUnsigned tells whether `mygo build` leaves the macOS bundle as
+// the Go linker signed it, ad hoc and without its resources: codesign
+// needs macOS, and no macos.signCommand signs it instead.
+func (c *Config) leavesAppUnsigned() bool {
+	return c.MacOS.SignCommand == "" && buildHost != "darwin"
+}
+
+// buildHost is the system `mygo build` runs on, which tests change.
+var buildHost = runtime.GOOS
 
 // replacePath moves src to dst, replacing what dst held. The old dst is
 // renamed away before it is removed, so a running app keeps its files.

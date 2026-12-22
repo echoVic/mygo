@@ -3,16 +3,19 @@
 package text
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"hash/maphash"
 	"log"
 	"math"
+	"math/bits"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
@@ -81,12 +84,14 @@ var (
 	iidIDWriteFont1         = guid{0xacd16696, 0x8c14, 0x4f5d, [8]byte{0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x38}}
 	iidIDWriteFontFace2     = guid{0xd8b768ff, 0x64bc, 0x4e66, [8]byte{0x98, 0x2b, 0xec, 0x8e, 0x87, 0xf6, 0x93, 0xf7}}
 	iidIDWriteFontFace3     = guid{0xd37d7598, 0x09be, 0x4222, [8]byte{0xa2, 0x36, 0x20, 0x81, 0x34, 0x1c, 0xc1, 0xf2}}
+	iidIDWriteFontFace5     = guid{0x98eff3a5, 0xb667, 0x479a, [8]byte{0xb1, 0x45, 0xe2, 0xfa, 0x5b, 0x9f, 0xdc, 0x29}}
 	iidIDWriteFactory3      = guid{0x9a1b41c3, 0xd3bb, 0x466a, [8]byte{0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65}}
 	iidIDWriteRendParams1   = guid{0x94413cf4, 0xa6fc, 0x4248, [8]byte{0x8b, 0x50, 0x66, 0x74, 0x34, 0x8f, 0xca, 0xd3}}
 	iidIDWritePixelSnapping = guid{0xeaf3a2da, 0xecf4, 0x4d24, [8]byte{0xb6, 0x44, 0xb3, 0x4f, 0x68, 0x42, 0x02, 0x4b}}
 	iidIDWriteTextRenderer  = guid{0xef8a8135, 0x5cc6, 0x45fe, [8]byte{0x88, 0x25, 0xc5, 0xa0, 0x72, 0x4e, 0xb8, 0x19}}
 	iidIDWriteTextLayout1   = guid{0x9064d822, 0x80a7, 0x465c, [8]byte{0xa9, 0x86, 0xdf, 0x65, 0xf7, 0x8b, 0x8f, 0xeb}}
 	iidIDWriteTextFormat1   = guid{0x5f174b49, 0x0d8b, 0x4cfb, [8]byte{0x8b, 0xca, 0xf1, 0xcc, 0xe9, 0xd0, 0x6c, 0x67}}
+	iidIDWriteTextLayout4   = guid{0x05a9bf42, 0x223f, 0x4441, [8]byte{0xb5, 0xfb, 0x82, 0x63, 0x68, 0x5f, 0x55, 0xe9}}
 )
 
 // Vtable indices, from the Windows SDK headers.
@@ -97,13 +102,14 @@ const (
 	comRelease        = 2
 
 	// IDWriteFactory
-	factoryGetSystemFontCollection = 3
-	factoryRegisterFontFileLoader  = 13
-	factoryCreateRenderingParams   = 10
-	factoryCreateTextFormat        = 15
-	factoryCreateTypography        = 16
-	factoryCreateTextLayout        = 18
-	factoryCreateGlyphRunAnalysis  = 23
+	factoryGetSystemFontCollection  = 3
+	factoryRegisterFontFileLoader   = 13
+	factoryUnregisterFontFileLoader = 14
+	factoryCreateRenderingParams    = 10
+	factoryCreateTextFormat         = 15
+	factoryCreateTypography         = 16
+	factoryCreateTextLayout         = 18
+	factoryCreateGlyphRunAnalysis   = 23
 	// IDWriteFactory2
 	factory2GetSystemFontFallback  = 26
 	factory2CreateFallbackBuilder  = 27
@@ -134,14 +140,25 @@ const (
 	// IDWriteFont1
 	font1IsMonospacedFont = 17
 	// IDWriteFontFace
+	faceGetSimulations        = 6
 	faceGetMetrics            = 8
 	faceGetDesignGlyphMetrics = 10
 	faceGetGlyphIndices       = 11
+	faceTryGetFontTable       = 12
+	faceReleaseFontTable      = 13
 	// IDWriteFontFace2
 	face2IsColorFont                 = 30
 	face2GetRecommendedRenderingMode = 34
 	// IDWriteFontFace3
 	face3GetRecommendedRenderingMode = 44
+	// IDWriteFontFace5
+	face5GetFontAxisValueCount = 53
+	face5GetFontAxisValues     = 54
+	face5GetFontResource       = 56
+	// IDWriteFontResource
+	resourceGetFontAxisCount  = 5
+	resourceGetFontAxisRanges = 7
+	resourceCreateFontFace    = 13
 	// IDWriteRenderingParams, and IDWriteRenderingParams1
 	paramsGetGamma                      = 3
 	paramsGetEnhancedContrast           = 4
@@ -175,6 +192,7 @@ const (
 	layoutGetClusterMetrics    = 62
 	layoutHitTestTextPosition  = 65
 	layout1SetCharacterSpacing = 69
+	layout4SetFontAxisValues   = 84
 	typographyAddFontFeature   = 3
 	glyphsGetAlphaTextureBound = 3
 	glyphsCreateAlphaTexture   = 4
@@ -220,6 +238,7 @@ const (
 	renderingModeDownsampled      = 7 // DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC_DOWNSAMPLED
 	measuringModeNatural          = 0
 	gridFitModeDefault            = 0
+	gridFitModeDisabled           = 1
 	antialiasModeClearType        = 0
 	antialiasModeGrayscale        = 1
 	outlineThresholdAntialiased   = 0
@@ -399,17 +418,20 @@ type dwrite struct {
 	han     []uint16
 	hanRead bool
 
-	exists  map[string]bool // whether the system has a family
+	exists map[string]bool // whether the system has a family
+	// picks are the families of family lists (family), until the app
+	// registers a font.
+	picks   map[string]familyPick
 	formats map[formatKey]uintptr
 	// fallbacks are the font fallbacks of family lists, 0 for a list of
 	// one family.
 	fallbacks map[string]uintptr
-	faces     map[faceKey]uintptr
+	faces     map[faceKey]dwFace
 	// fonts are the Fonts of faces at sizes, which hold a reference to
 	// their face until they are unreachable (nativeFonts).
 	fonts map[fontKey]*Font
-	// numbers holds what text formats shape numbers into (shapeNumber).
-	numbers map[formatKey]*numberFont
+	// ascii holds what text formats shape short printable ASCII into.
+	ascii map[formatKey]*asciiFont
 	// wholes are the texts wrapping lately, shaped into one line, wrapFonts
 	// what wrapping them keeps for text formats (wrapWhole), textSeed seeds
 	// the hashes of their keys, and frame counts the frames.
@@ -444,6 +466,23 @@ type dwrite struct {
 	// firsts is room for the code unit starting the cluster of each glyph of
 	// a run (run).
 	firsts []uint32
+	// Reusable shaping buffers, not retained past the call that fills them.
+	u16          []uint16
+	index        []int
+	units        []uint32
+	metrics      []dwLineMetrics
+	ends         []uint32
+	clusters     []dwClusterMetrics
+	drawRuns     []dwRun
+	drawGlyphs   []uint16
+	drawAdvances []float32
+	drawOffsets  []dwGlyphOffset
+	drawClusters []uint16
+	hit          struct {
+		x, y  float32
+		m     dwHitTestMetrics
+		count uint32
+	}
 }
 
 // appFont is a font file the app registers: its own families, the
@@ -485,6 +524,17 @@ type faceKey struct {
 	italic bool
 }
 
+// dwFace is the face of a family that a weight and style match.
+type dwFace struct {
+	face uintptr
+	// axis says the face is an instance of a variable font at the weight,
+	// on its weight axis, which none of the family's named instances has:
+	// DirectWrite matches weights against those (Segoe UI Variable's 500
+	// draws its Semibold, 600), so the text it draws takes the weight as
+	// the axis's value too (weightAxes, #2137).
+	axis bool
+}
+
 type fontKey struct {
 	face uintptr
 	size float32
@@ -500,11 +550,12 @@ func newDWrite() (*dwrite, error) {
 	}
 	e := &dwrite{
 		exists:    map[string]bool{},
+		picks:     map[string]familyPick{},
 		formats:   map[formatKey]uintptr{},
 		fallbacks: map[string]uintptr{},
-		faces:     map[faceKey]uintptr{},
+		faces:     map[faceKey]dwFace{},
 		fonts:     map[fontKey]*Font{},
-		numbers:   map[formatKey]*numberFont{},
+		ascii:     map[formatKey]*asciiFont{},
 		wholes:    map[wholeKey]*keptWhole{},
 		wrapFonts: map[formatKey]*wrapFont{},
 		textSeed:  maphash.MakeSeed(),
@@ -611,9 +662,27 @@ func (e *dwrite) hasSystem(family string) bool {
 	return ok
 }
 
+// familyPick is the family a list draws with, and whether it is the app's.
+type familyPick struct {
+	name   string
+	custom bool
+}
+
 // family returns the first family of a list the app or the system has,
 // and whether it is the app's.
 func (e *dwrite) family(list string) (string, bool) {
+	if p, ok := e.picks[list]; ok {
+		return p.name, p.custom
+	}
+	name, custom := e.pickFamily(list)
+	if len(e.picks) >= 256 {
+		clear(e.picks)
+	}
+	e.picks[list] = familyPick{name, custom}
+	return name, custom
+}
+
+func (e *dwrite) pickFamily(list string) (string, bool) {
 	for _, f := range familyList(list) {
 		if g := generic(f); g != "" {
 			for _, name := range dwGeneric[g] {
@@ -758,16 +827,92 @@ func (e *dwrite) fallback(list string) uintptr {
 
 func (e *dwrite) font(style Style) *Font {
 	family, custom := e.family(style.Family)
-	key := faceKey{family, custom, style.weight(), style.Italic}
-	face, ok := e.faces[key]
-	if !ok {
-		face = e.matchFace(e.collection(custom), family, key.weight, key.italic)
-		e.faces[key] = face
-	}
+	face := e.face(family, custom, style.weight(), style.Italic).face
 	if face == 0 {
 		return nil
 	}
 	return e.fontOf(face, style.FontSize(), false, false)
+}
+
+// face returns the face of a family that a weight and style match: the
+// face DirectWrite matches, or the instance of its variable font at the
+// weight, when its named instances lack the weight and its weight axis
+// has it.
+func (e *dwrite) face(family string, custom bool, weight int, italic bool) dwFace {
+	key := faceKey{family, custom, weight, italic}
+	f, ok := e.faces[key]
+	if !ok {
+		f.face = e.matchFace(e.collection(custom), family, weight, italic)
+		if inst := weightInstance(f.face, weight); inst != 0 {
+			release(f.face)
+			f = dwFace{inst, true}
+		}
+		e.faces[key] = f
+	}
+	return f
+}
+
+// axisValue is a DWRITE_FONT_AXIS_VALUE, and axisRange a
+// DWRITE_FONT_AXIS_RANGE.
+type axisValue struct {
+	tag   uint32
+	value float32
+}
+
+type axisRange struct {
+	tag      uint32
+	min, max float32
+}
+
+const tagWght = 'w' | 'g'<<8 | 'h'<<16 | 't'<<24
+
+func weightAxis(weight int) axisValue {
+	return axisValue{tagWght, float32(weight)}
+}
+
+// weightInstance returns the instance of a variable font face at a value
+// of its weight axis other than its own, with the face's values of the
+// other axes (Segoe UI Variable Display's optical size among them); 0
+// when the face is not variable (or Windows older than 10 1803), its
+// weight axis lacks the weight, or the face is of the weight.
+func weightInstance(face uintptr, weight int) uintptr {
+	if face == 0 {
+		return 0
+	}
+	f5 := queryInterface(face, &iidIDWriteFontFace5)
+	if f5 == 0 {
+		return 0
+	}
+	defer release(f5)
+	n := uint32(call(f5, face5GetFontAxisValueCount))
+	if n == 0 {
+		return 0
+	}
+	values := make([]axisValue, n)
+	if failed(call(f5, face5GetFontAxisValues, uintptr(unsafe.Pointer(&values[0])), uintptr(n))) {
+		return 0
+	}
+	var res uintptr
+	if failed(call(f5, face5GetFontResource, uintptr(unsafe.Pointer(&res)))) {
+		return 0
+	}
+	defer release(res)
+	ranges := make([]axisRange, call(res, resourceGetFontAxisCount))
+	if len(ranges) == 0 || failed(call(res, resourceGetFontAxisRanges, uintptr(unsafe.Pointer(&ranges[0])), uintptr(len(ranges)))) {
+		return 0
+	}
+	w := float32(weight)
+	r := slices.IndexFunc(ranges, func(r axisRange) bool { return r.tag == tagWght })
+	v := slices.IndexFunc(values, func(v axisValue) bool { return v.tag == tagWght })
+	if r < 0 || v < 0 || w < ranges[r].min || w > ranges[r].max || values[v].value == w {
+		return 0
+	}
+	values[v].value = w
+	var inst uintptr
+	if failed(call(res, resourceCreateFontFace, call(face, faceGetSimulations), uintptr(unsafe.Pointer(&values[0])), uintptr(n), uintptr(unsafe.Pointer(&inst)))) {
+		return 0
+	}
+	return inst
 }
 
 // matchFace returns the face of a family that best matches a weight and
@@ -806,7 +951,9 @@ func (e *dwrite) fontOf(face uintptr, size float32, text, cell bool) *Font {
 	var m dwFontMetrics
 	call(face, faceGetMetrics, uintptr(unsafe.Pointer(&m)))
 	em := size / float32(max(m.designUnitsPerEm, 1))
-	f := &Font{Size: size, Ascent: float32(m.ascent) * em, Descent: float32(m.descent) * em, LineGap: float32(m.lineGap) * em, native: face, thin: e.isThin(face), color: !text && isColor(face),
+	f := &Font{Size: size, Ascent: float32(m.ascent) * em, Descent: float32(m.descent) * em, LineGap: float32(m.lineGap) * em,
+		CapHeight: float32(m.capHeight) * em, XHeight: float32(m.xHeight) * em,
+		native: face, thin: e.isThin(face), color: !text && isColor(face),
 		underlineTop: float32(m.underlinePosition) * em, underlineThick: float32(m.underlineThickness) * em,
 		strikeTop: float32(m.strikethroughPosition) * em, strikeThick: float32(m.strikethroughThickness) * em}
 	if cell {
@@ -831,7 +978,11 @@ var (
 	rendererVtbl [10]uintptr
 	rendererObj  struct{ vtbl *[10]uintptr }
 	drawMu       sync.Mutex
-	drawing      []dwRun
+	drawing      []dwRawRun
+	drawGlyphs   []uint16
+	drawAdvances []float32
+	drawOffsets  []dwGlyphOffset
+	drawClusters []uint16
 )
 
 func textRenderer() uintptr {
@@ -898,6 +1049,17 @@ func rendererDrawDecoration(this, context, a2, a3, a4, a5 uintptr) uintptr { ret
 
 func rendererDrawInlineObject(this, context, a2, a3, a4, a5, a6, a7 uintptr) uintptr { return 0 }
 
+// dwRawRun records a glyph run inside the flat draw buffers during Draw.
+type dwRawRun struct {
+	face   uintptr
+	size   float32
+	rtl    bool
+	pos, n uint32
+	g0, g1 int
+	o0, o1 int
+	c0, c1 int
+}
+
 // dwRun is a glyph run of a layout, copied.
 type dwRun struct {
 	face     uintptr
@@ -912,22 +1074,84 @@ type dwRun struct {
 
 func collect(run *dwGlyphRun, desc *dwGlyphRunDescription) {
 	n := int(run.glyphCount)
-	r := dwRun{face: run.fontFace, size: run.fontEmSize, rtl: run.bidiLevel&1 != 0, pos: desc.textPosition, n: desc.textLength}
+	r := dwRawRun{face: run.fontFace, size: run.fontEmSize, rtl: run.bidiLevel&1 != 0, pos: desc.textPosition, n: desc.textLength}
 	if n > 0 {
-		r.glyphs = slices.Clone(unsafe.Slice(run.glyphIndices, n))
-		r.advances = slices.Clone(unsafe.Slice(run.glyphAdvances, n))
+		r.g0 = len(drawGlyphs)
+		drawGlyphs = append(drawGlyphs, unsafe.Slice(run.glyphIndices, n)...)
+		drawAdvances = append(drawAdvances, unsafe.Slice(run.glyphAdvances, n)...)
+		r.g1 = len(drawGlyphs)
 		if run.glyphOffsets != nil {
-			r.offsets = slices.Clone(unsafe.Slice(run.glyphOffsets, n))
+			r.o0 = len(drawOffsets)
+			drawOffsets = append(drawOffsets, unsafe.Slice(run.glyphOffsets, n)...)
+			r.o1 = len(drawOffsets)
 		}
 	}
 	if desc.clusterMap != nil && desc.textLength > 0 {
-		r.clusters = slices.Clone(unsafe.Slice(desc.clusterMap, desc.textLength))
+		r.c0 = len(drawClusters)
+		drawClusters = append(drawClusters, unsafe.Slice(desc.clusterMap, desc.textLength)...)
+		r.c1 = len(drawClusters)
 	}
 	drawing = append(drawing, r)
 }
 
+// drawLayoutRuns runs IDWriteTextLayout::Draw and copies the collected runs
+// into e's flat scratch buffers without per-run allocations.
+func (e *dwrite) drawLayoutRuns(layout uintptr) []dwRun {
+	drawMu.Lock()
+	drawing = drawing[:0]
+	drawGlyphs = drawGlyphs[:0]
+	drawAdvances = drawAdvances[:0]
+	drawOffsets = drawOffsets[:0]
+	drawClusters = drawClusters[:0]
+	method[func(this, context, renderer uintptr, x, y float32) uintptr](layout, layoutDraw)(layout, 0, textRenderer(), 0, 0)
+	e.drawGlyphs = append(e.drawGlyphs[:0], drawGlyphs...)
+	e.drawAdvances = append(e.drawAdvances[:0], drawAdvances...)
+	e.drawOffsets = append(e.drawOffsets[:0], drawOffsets...)
+	e.drawClusters = append(e.drawClusters[:0], drawClusters...)
+	e.drawRuns = e.drawRuns[:0]
+	for _, r := range drawing {
+		dr := dwRun{
+			face:     r.face,
+			size:     r.size,
+			rtl:      r.rtl,
+			pos:      r.pos,
+			n:        r.n,
+			glyphs:   e.drawGlyphs[r.g0:r.g1],
+			advances: e.drawAdvances[r.g0:r.g1],
+		}
+		if r.o1 > r.o0 {
+			dr.offsets = e.drawOffsets[r.o0:r.o1]
+		}
+		if r.c1 > r.c0 {
+			dr.clusters = e.drawClusters[r.c0:r.c1]
+		}
+		e.drawRuns = append(e.drawRuns, dr)
+	}
+	if cap(drawGlyphs) > maxScratch {
+		drawing, drawGlyphs, drawAdvances, drawOffsets, drawClusters = nil, nil, nil, nil, nil
+	}
+	drawMu.Unlock()
+	return e.drawRuns
+}
+
+// dropShapingBufs releases reusable shaping scratch when idle or after large texts.
+func (e *dwrite) dropShapingBufs(force bool) {
+	if force || cap(e.u16) > maxScratch {
+		e.u16, e.index, e.units = nil, nil, nil
+	}
+	if force || cap(e.metrics) > maxScratch {
+		e.metrics, e.ends = nil, nil
+	}
+	if force || cap(e.clusters) > maxScratch {
+		e.clusters = nil
+	}
+	if force || cap(e.drawGlyphs) > maxScratch || cap(e.drawClusters) > maxScratch {
+		e.drawRuns, e.drawGlyphs, e.drawAdvances, e.drawOffsets, e.drawClusters = nil, nil, nil, nil, nil
+	}
+}
+
 func (e *dwrite) shape(text []rune, style Style, spans []Span, width float32, rtl, wholeWords bool) []shapedLine {
-	if lines := e.shapeNumber(text, style, spans, width, rtl); lines != nil {
+	if lines := e.shapeASCII(text, style, spans, width, rtl); lines != nil {
 		return lines
 	}
 	if wrapsFromWhole(text, style, spans, width, rtl, wholeWords) {
@@ -944,7 +1168,16 @@ func (e *dwrite) shapeText(text []rune, style Style, spans []Span, width float32
 	if format == 0 || len(text) == 0 {
 		return nil
 	}
-	u16, index := utf16Text(text)
+	keepsWords := keepsAnyWords(style.Lang, spans)
+	var u16 []uint16
+	var index []int
+	if keepsWords {
+		// keepWords calls e.shape recursively while still reading index.
+		u16, index = utf16Text(text)
+	} else {
+		e.u16, e.index = appendUTF16(e.u16[:0], e.index[:0], text)
+		u16, index = e.u16, e.index
+	}
 	// A line as wide as the width fits it: the layout that gave the width
 	// summed the same advances, and may come out a rounding under them, which
 	// would wrap the line's last cluster (as canvas_js.go allows too).
@@ -952,6 +1185,9 @@ func (e *dwrite) shapeText(text []rune, style Style, spans []Span, width float32
 	if width > 0 {
 		wrapAt = width + 1e-3
 	}
+	// The layout's inline objects, unpinned after it is released.
+	var objects layoutObjects
+	defer objects.unpin()
 	var layout uintptr
 	hr := method[func(this uintptr, text *uint16, n uint32, format uintptr, width, height float32, out *uintptr) uintptr](e.factory, factoryCreateTextLayout)(
 		e.factory, &u16[0], uint32(len(u16)), format, wrapAt, maxLayoutHeight, &layout)
@@ -971,7 +1207,7 @@ func (e *dwrite) shapeText(text []rune, style Style, spans []Span, width float32
 		// Every stop at multiples of it, from the start of each line.
 		method[func(this uintptr, stop float32) uintptr](layout, formatSetIncrementalTab)(layout, style.tabStop)
 	}
-	e.typeset(layout, style, spans, text)
+	e.typeset(&objects, layout, style, spans, text)
 	if rtl {
 		// Trailing alignment keeps the lines at the left, as left-to-right
 		// lines are.
@@ -979,29 +1215,30 @@ func (e *dwrite) shapeText(text []rune, style Style, spans []Span, width float32
 		call(layout, formatSetTextAlignment, textAlignmentTrailing)
 	}
 
-	var count uint32
-	if hr := call(layout, layoutGetLineMetrics, 0, 0, uintptr(unsafe.Pointer(&count))); failed(hr) && uint32(hr) != errNotSufficientBuffer || count == 0 {
+	e.hit.count = 0
+	metrics := growTo(e.metrics, max(cap(e.metrics), 16))
+	e.metrics = metrics
+	hr = call(layout, layoutGetLineMetrics, uintptr(unsafe.Pointer(&metrics[0])), uintptr(len(metrics)), uintptr(unsafe.Pointer(&e.hit.count)))
+	if uint32(hr) == errNotSufficientBuffer && e.hit.count > 0 {
+		metrics = growTo(e.metrics, int(e.hit.count))
+		e.metrics = metrics
+		hr = call(layout, layoutGetLineMetrics, uintptr(unsafe.Pointer(&metrics[0])), uintptr(len(metrics)), uintptr(unsafe.Pointer(&e.hit.count)))
+	}
+	if failed(hr) || e.hit.count == 0 {
 		return nil
 	}
-	metrics := make([]dwLineMetrics, count)
-	if failed(call(layout, layoutGetLineMetrics, uintptr(unsafe.Pointer(&metrics[0])), uintptr(count), uintptr(unsafe.Pointer(&count)))) {
-		return nil
-	}
-	if count > 1 && keepsAnyWords(style.Lang, spans) {
+	metrics = metrics[:e.hit.count]
+	if len(metrics) > 1 && keepsWords {
 		if lines := e.keepWords(layout, text, style, spans, wrapAt, rtl, wholeWords, metrics, index); lines != nil {
 			return lines
 		}
 	}
 
-	drawMu.Lock()
-	drawing = drawing[:0]
-	method[func(this, context, renderer uintptr, x, y float32) uintptr](layout, layoutDraw)(layout, 0, textRenderer(), 0, 0)
-	runs := slices.Clone(drawing)
-	drawMu.Unlock()
-	runs = tabRuns(layout, u16, runs)
+	runs := tabRuns(layout, u16, e.drawLayoutRuns(layout))
 
 	lines := make([]shapedLine, len(metrics))
-	ends := make([]uint32, len(metrics)) // the code unit ending each line
+	ends := growTo(e.ends, len(metrics)) // the code unit ending each line
+	e.ends = ends
 	pos := uint32(0)
 	for i, m := range metrics {
 		lines[i].start = index[min(int(pos), len(u16))]
@@ -1021,10 +1258,8 @@ func (e *dwrite) shapeText(text []rune, style Style, spans []Span, width float32
 		if !r.rtl {
 			at += r.firstGlyphUnit()
 		}
-		var x, y float32
-		var hit dwHitTestMetrics
-		call(layout, layoutHitTestTextPosition, uintptr(at), 0, uintptr(unsafe.Pointer(&x)), uintptr(unsafe.Pointer(&y)), uintptr(unsafe.Pointer(&hit)))
-		run, left := e.run(layout, u16, r, x, index)
+		call(layout, layoutHitTestTextPosition, uintptr(at), 0, uintptr(unsafe.Pointer(&e.hit.x)), uintptr(unsafe.Pointer(&e.hit.y)), uintptr(unsafe.Pointer(&e.hit.m)))
+		run, left := e.run(layout, u16, r, e.hit.x, index)
 		// The runs of a line go from left to right, whatever order
 		// DirectWrite draws them in: a line is few runs, nearly in order,
 		// insertion sorted.
@@ -1036,15 +1271,8 @@ func (e *dwrite) shapeText(text []rune, style Style, spans []Span, width float32
 		}
 		lefts[li], lines[li].runs = ls, rs
 	}
-	if len(layoutObjects.objects) > 0 {
-		units := make([]uint32, len(text)+1)
-		for i, r := range text {
-			units[i+1] = units[i] + 1
-			if r >= 0x10000 {
-				units[i+1]++
-			}
-		}
-		objectRuns(layout, lines, ends, spans, units, index)
+	if len(objects.objects) > 0 {
+		objectRuns(layout, lines, ends, spans, e.units, index)
 	}
 	return lines
 }
@@ -1054,6 +1282,8 @@ const (
 	clusterCanWrapLineAfter = 1 << iota
 	clusterIsWhitespace
 	clusterIsNewline
+	clusterIsSoftHyphen
+	clusterIsRightToLeft
 )
 
 // keepWords breaks text, which layout laid out in lines of metrics, at
@@ -1221,11 +1451,14 @@ func distance(r dwRun, i uint32) uint32 {
 }
 
 // typeset applies a style's letter spacing and OpenType features to a text
-// layout of text, and the styles of its spans to their ranges.
-func (e *dwrite) typeset(layout uintptr, style Style, spans []Span, text []rune) {
+// layout of text, and the styles of its spans to their ranges, keeping its
+// inline objects in objects.
+func (e *dwrite) typeset(objects *layoutObjects, layout uintptr, style Style, spans []Span, text []rune) {
 	// The code unit of each rune, and a DWRITE_TEXT_RANGE of runes, passed
 	// in a register.
-	units := make([]uint32, len(text)+1)
+	units := growTo(e.units, len(text)+1)
+	e.units = units
+	units[0] = 0
 	for i, r := range text {
 		units[i+1] = units[i] + 1
 		if r >= 0x10000 {
@@ -1236,6 +1469,7 @@ func (e *dwrite) typeset(layout uintptr, style Style, spans []Span, text []rune)
 		return uintptr(units[from]) | uintptr(units[to]-units[from])<<32
 	}
 	all := textRange(0, len(text))
+	e.weightAxes(layout, style, spans, text, textRange)
 	e.spacing(layout, style.LetterSpacing, false, all)
 	e.typography(layout, style.Features, all)
 	from := 0
@@ -1258,6 +1492,9 @@ func (e *dwrite) typeset(layout uintptr, style Style, spans []Span, text []rune)
 		}
 		if sp.Italic {
 			call(layout, layoutSetFontStyle, fontStyleItalic, r)
+		} else if sp.Upright {
+			// Upright in an italic text: the format's style is italic.
+			call(layout, layoutSetFontStyle, fontStyleNormal, r)
 		}
 		if sp.Size > 0 {
 			method[func(this uintptr, size float32, r uintptr) uintptr](layout, layoutSetFontSize)(layout, sp.Size, r)
@@ -1285,7 +1522,81 @@ func (e *dwrite) typeset(layout uintptr, style Style, spans []Span, text []rune)
 			}
 		}
 	}
-	setObjects(layout, spans, units)
+	setObjects(objects, layout, spans, units)
+}
+
+// weightAxes gives the runes that a variable font draws at a weight none
+// of its named instances has (dwFace.axis) that weight as the value of
+// its weight axis, which DirectWrite instances the font at. Only those
+// runes: the axis's value takes part in matching too, and families
+// without the axis match a weight differently with it, the fallback's
+// among them (Yu Gothic UI's 650 would draw its Semilight, 350, rather
+// than its Bold).
+func (e *dwrite) weightAxes(layout uintptr, style Style, spans []Span, text []rune, textRange func(from, to int) uintptr) {
+	faceOf := func(list string, weight int, italic bool) dwFace {
+		family, custom := e.family(list)
+		return e.face(family, custom, weight, italic)
+	}
+	type segment struct {
+		from, to, weight int
+		face             dwFace
+	}
+	base := segment{weight: style.weight(), face: faceOf(style.Family, style.weight(), style.Italic)}
+	var segments []segment
+	add := func(sg segment) {
+		if sg.face.axis && sg.to > sg.from {
+			segments = append(segments, sg)
+		}
+	}
+	from := 0
+	for _, sp := range spans {
+		to := max(from, min(sp.End, len(text)))
+		sg := base
+		if sp.Family != "" || sp.Weight > 0 || sp.Italic || sp.Upright {
+			list := cmp.Or(sp.Family, style.Family)
+			if sp.Weight > 0 {
+				sg.weight = min(sp.Weight, 999)
+			}
+			sg.face = faceOf(list, sg.weight, sp.style(style).Italic)
+		}
+		sg.from, sg.to = from, to
+		add(sg)
+		from = to
+	}
+	base.from, base.to = from, len(text)
+	add(base)
+	if len(segments) == 0 {
+		return
+	}
+	l4 := queryInterface(layout, &iidIDWriteTextLayout4) // Windows 10 1803
+	if l4 == 0 {
+		return
+	}
+	defer release(l4)
+	for _, sg := range segments {
+		// The runes the face has a glyph for, which it draws.
+		runes := make([]uint32, sg.to-sg.from)
+		for i, r := range text[sg.from:sg.to] {
+			runes[i] = uint32(r)
+		}
+		glyphs := make([]uint16, len(runes))
+		if failed(call(sg.face.face, faceGetGlyphIndices, uintptr(unsafe.Pointer(&runes[0])), uintptr(len(runes)), uintptr(unsafe.Pointer(&glyphs[0])))) {
+			continue
+		}
+		v := weightAxis(sg.weight)
+		for i := 0; i < len(glyphs); {
+			if glyphs[i] == 0 {
+				i++
+				continue
+			}
+			j := i + 1
+			for j < len(glyphs) && glyphs[j] != 0 {
+				j++
+			}
+			call(l4, layout4SetFontAxisValues, uintptr(unsafe.Pointer(&v)), 1, textRange(sg.from+i, sg.from+j))
+			i = j
+		}
+	}
 }
 
 // spacing adds letter spacing to a range of a text layout, or, set, makes
@@ -1503,7 +1814,7 @@ func (e *dwrite) decorate(r decoRange) []Stroke {
 		x0, x1 := r.span(i, j)
 		var top, thick float32
 		if r.d == Underline {
-			top = float32(math.Round(float64(base))) + float32(math.Round(float64(-f.underlineTop*s)))
+			top = e.baseline(base) + float32(math.Round(float64(-f.underlineTop*s)))
 			thick = f.underlineThick * s
 		} else {
 			top = base - f.strikeTop*s
@@ -1519,9 +1830,42 @@ func (e *dwrite) decorate(r decoRange) []Stroke {
 func eighths(v float32) float32 { return float32(math.Ceil(float64(v)*8-0.5)) / 8 }
 
 // baseline is the nearest whole pixel, where DirectWrite snaps baselines.
-func (e *dwrite) baseline(y float32) float32 { return float32(math.Round(float64(y))) }
+func (e *dwrite) baseline(y float32) float32 { return nearest(y) }
 
 func (e *dwrite) glyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel bool) bitmap {
+	return e.hinted(f, id, scale, dx, subpixel, true)
+}
+
+// usesIntegerPPEM reads bit 3 of the flags in the OpenType head table.
+// Glyph rasterization holds the System lock, so each Font checks it once.
+func (f *Font) usesIntegerPPEM() bool {
+	if !f.checkedPPEM {
+		f.checkedPPEM = true
+		const headTag = 'h' | 'e'<<8 | 'a'<<16 | 'd'<<24
+		var data *[18]byte
+		var size, exists uint32
+		var tableContext uintptr
+		if !failed(call(f.native, faceTryGetFontTable, headTag, uintptr(unsafe.Pointer(&data)),
+			uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&tableContext)), uintptr(unsafe.Pointer(&exists)))) && exists != 0 {
+			f.integerPPEM = data != nil && size >= 18 && data[17]&(1<<3) != 0
+			call(f.native, faceReleaseFontTable, tableContext)
+		}
+	}
+	return f.integerPPEM
+}
+
+// unhintedGlyph draws glyphs for scaled text without fitting to the
+// pixel grid. For fonts such as Segoe UI, DirectWrite still rounds the
+// pixels per em. Rasterize at roughly twice the requested size and
+// downsample by the exact ratio. The extra resolution keeps pixel
+// coverage when the glyph falls between pixels (#2713).
+func (e *dwrite) unhintedGlyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel bool) bitmap {
+	return e.hinted(f, id, scale, dx, subpixel, false)
+}
+
+// hinted is glyph, grid fitted as DirectWrite recommends if hint, else
+// not at all (with IDWriteFactory2, from Windows 8.1).
+func (e *dwrite) hinted(f *Font, id uint32, scale, dx float32, subpixel, hint bool) bitmap {
 	e.settings()
 	index := uint16(id)
 	var advance float32
@@ -1535,6 +1879,16 @@ func (e *dwrite) glyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel 
 		}
 	}
 	mode, gridFit := e.mode(f, scale)
+	ratio := float64(1)
+	if !hint && mode != renderingModeAliased {
+		gridFit = gridFitModeDisabled
+		em := float64(run.fontEmSize)
+		if ppem := math.Round(2 * em); ppem >= 1 && f.usesIntegerPPEM() {
+			ratio = em / ppem
+			run.fontEmSize = float32(ppem)
+			dx /= float32(ratio)
+		}
+	}
 	subpixel = subpixel && e.clearType
 	a, r, ok := e.analyzeAs(&run, dx, 0, mode, gridFit, subpixel)
 	if !ok {
@@ -1547,13 +1901,74 @@ func (e *dwrite) glyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel 
 		if pix == nil {
 			return bitmap{}
 		}
-		return bitmap{left: int(r.left), top: int(r.top), w: w, h: h, pix: pix, subpixel: true}
+		return bitmap{left: int(r.left), top: int(r.top), w: w, h: h, pix: pix, subpixel: true}.scaleCoverage(ratio)
 	}
 	alpha := e.alpha(a, r)
 	if alpha == nil {
 		return bitmap{}
 	}
-	return bitmap{left: int(r.left), top: int(r.top), w: w, h: h, pix: alpha}
+	return bitmap{left: int(r.left), top: int(r.top), w: w, h: h, pix: alpha}.scaleCoverage(ratio)
+}
+
+// scaleCoverage resizes a mask around the glyph origin, counting the
+// fraction of each destination pixel covered by each source pixel.
+func (b bitmap) scaleCoverage(ratio float64) bitmap {
+	if ratio == 1 || b.w == 0 || b.h == 0 {
+		return b
+	}
+	left := int(math.Floor(float64(b.left) * ratio))
+	top := int(math.Floor(float64(b.top) * ratio))
+	right := int(math.Ceil(float64(b.left+b.w) * ratio))
+	bottom := int(math.Ceil(float64(b.top+b.h) * ratio))
+	w, h := right-left, bottom-top
+	channels := 1
+	if b.subpixel {
+		channels = 4
+	}
+	pix := make([]byte, w*h*channels)
+	xmin, ymin, xmax, ymax := w, h, 0, 0
+	for y := range h {
+		y0 := float64(top+y)/ratio - float64(b.top)
+		y1 := float64(top+y+1)/ratio - float64(b.top)
+		for x := range w {
+			x0 := float64(left+x)/ratio - float64(b.left)
+			x1 := float64(left+x+1)/ratio - float64(b.left)
+			var sum [4]float64
+			for sy := max(0, int(math.Floor(y0))); sy < min(b.h, int(math.Ceil(y1))); sy++ {
+				wy := min(y1, float64(sy+1)) - max(y0, float64(sy))
+				for sx := max(0, int(math.Floor(x0))); sx < min(b.w, int(math.Ceil(x1))); sx++ {
+					wx := min(x1, float64(sx+1)) - max(x0, float64(sx))
+					i := (sy*b.w + sx) * channels
+					for c := range channels {
+						sum[c] += float64(b.pix[i+c]) * wx * wy
+					}
+				}
+			}
+			i := (y*w + x) * channels
+			ink := byte(0)
+			for c := range channels {
+				a := byte(min(255, sum[c]*ratio*ratio+0.5))
+				pix[i+c] = a
+				ink |= a
+			}
+			if ink != 0 {
+				xmin, ymin = min(xmin, x), min(ymin, y)
+				xmax, ymax = max(xmax, x+1), max(ymax, y+1)
+			}
+		}
+	}
+	if xmin >= xmax {
+		return bitmap{}
+	}
+	// The analysis can include transparent padding. Off-grid resampling
+	// can add another empty row or column, so keep only the ink bounds.
+	row := (xmax - xmin) * channels
+	for y := ymin; y < ymax; y++ {
+		i := (y*w + xmin) * channels
+		copy(pix[(y-ymin)*row:], pix[i:i+row])
+	}
+	return bitmap{left: left + xmin, top: top + ymin, w: xmax - xmin, h: ymax - ymin,
+		pix: pix[:(ymax-ymin)*row], subpixel: b.subpixel}
 }
 
 // join: Direct2D draws the glyphs of a run from its glyph cache, each in
@@ -1856,9 +2271,11 @@ func (e *dwrite) register(data []byte, family string) error {
 		}
 		e.loader = loader
 	}
-	// Without an owner, the loader copies the data.
+	// With an owner, the loader keeps a pointer to the data rather than
+	// a copy of it (fontData).
+	owner := keepFontData(data)
 	var file uintptr
-	if hr := call(e.loader, loaderCreateInMemoryFontFileReference, e.factory, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), 0, uintptr(unsafe.Pointer(&file))); failed(hr) {
+	if hr := call(e.loader, loaderCreateInMemoryFontFileReference, e.factory, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), owner, uintptr(unsafe.Pointer(&file))); failed(hr) {
 		return fmt.Errorf("mygo: cannot add font (HRESULT %#08x)", uint32(hr))
 	}
 	set, err := e.fileSet(file)
@@ -1910,6 +2327,8 @@ func (e *dwrite) register(data []byte, family string) error {
 	for _, name := range names {
 		e.aliases[strings.ToLower(name)] = name
 	}
+	// Lists may draw with the app's fonts now.
+	clear(e.picks)
 	if family != "" {
 		e.aliases[strings.ToLower(family)] = alias
 		// Listed under the name the app gave it, which is the one it uses.
@@ -1929,6 +2348,60 @@ func (e *dwrite) register(data []byte, family string) error {
 		}
 	}
 	return nil
+}
+
+// fontData is the owner of the data of the fonts engines register, for
+// their in-memory loaders to read in place: without an owner, a loader
+// copies the data, and each engine has a loader of its own, as each
+// Tester's has, so a font took its size again in every Tester (#1902).
+// The data stays where it is, pinned for the process (pinFontData), and
+// owner is the IUnknown each loader holds while it reads it: a COM object
+// of Go whose methods are created once (callbacks are never freed), which
+// counts its references but never lets go of the data.
+var fontData struct {
+	mu    sync.Mutex
+	vtbl  [3]uintptr
+	owner fontOwner
+}
+
+type fontOwner struct {
+	vtbl *[3]uintptr
+	refs atomic.Int64
+}
+
+// keepFontData pins data for the process and returns the owner of it to
+// give DirectWrite.
+func keepFontData(data []byte) uintptr {
+	pinFontData(data)
+	fontData.mu.Lock()
+	defer fontData.mu.Unlock()
+	if fontData.owner.vtbl == nil {
+		fontData.vtbl = [3]uintptr{
+			syscall.NewCallback(fontOwnerQueryInterface),
+			syscall.NewCallback(fontOwnerAddRef),
+			syscall.NewCallback(fontOwnerRelease),
+		}
+		fontData.owner.vtbl = &fontData.vtbl
+	}
+	return uintptr(unsafe.Pointer(&fontData.owner))
+}
+
+func fontOwnerQueryInterface(this, iid, out uintptr) uintptr {
+	if *(*guid)(ptr(iid)) == iidIUnknown {
+		fontOwnerAddRef(this)
+		*(*uintptr)(ptr(out)) = this
+		return 0
+	}
+	*(*uintptr)(ptr(out)) = 0
+	return errNoInterface
+}
+
+func fontOwnerAddRef(this uintptr) uintptr {
+	return uintptr(uint32((*fontOwner)(ptr(this)).refs.Add(1)))
+}
+
+func fontOwnerRelease(this uintptr) uintptr {
+	return uintptr(uint32((*fontOwner)(ptr(this)).refs.Add(-1)))
 }
 
 // newCollection returns a font collection of the app's fonts.
@@ -2192,11 +2665,71 @@ func (e *dwrite) fontCount() int { return len(e.fonts) }
 // refers to them (releaseFonts).
 func (e *dwrite) forgetFonts() {
 	clear(e.fonts)
-	clear(e.numbers)
+	clear(e.ascii)
 	clear(e.wholes)
 	clear(e.wrapFonts)
+	e.dropShapingBufs(true)
 	e.dropScratch()
 }
 
 // releaseFonts releases the faces of the Fonts nothing refers to.
 func (e *dwrite) releaseFonts() { e.releaseDead(release) }
+
+// close releases what the engine holds of DirectWrite once its System is
+// unreachable (engineCloser): its text formats, font fallbacks, faces and
+// rendering parameters, the app's fonts it registered with their
+// collection and loader, which it unregisters, the system's collection
+// and its references to the factory, which DirectWrite shares.
+func (e *dwrite) close() {
+	e.forgetFonts()
+	e.closeFonts(release)
+	for _, f := range e.formats {
+		release(f)
+	}
+	clear(e.formats)
+	for _, fb := range e.fallbacks {
+		release(fb)
+	}
+	clear(e.fallbacks)
+	for _, face := range e.faces {
+		release(face.face)
+	}
+	clear(e.faces)
+	release(e.params)
+	release(e.custom)
+	for _, f := range e.app {
+		release(f.file)
+		for _, g := range f.given {
+			release(g.ref)
+		}
+	}
+	e.app = nil
+	if e.loader != 0 {
+		call(e.factory, factoryUnregisterFontFileLoader, e.loader)
+		release(e.loader)
+	}
+	release(e.system)
+	for _, f := range []uintptr{e.factory5, e.factory3, e.factory2, e.factory} {
+		release(f)
+	}
+	e.params, e.custom, e.loader, e.system = 0, 0, 0, 0
+	e.factory, e.factory2, e.factory3, e.factory5 = 0, 0, 0, 0
+}
+
+// fontTable returns a copy of f's table tagged tag, nil if it has none
+// (tableReader).
+func (e *dwrite) fontTable(f *Font, tag uint32) []byte {
+	var data *byte
+	var size, exists uint32
+	var tableContext uintptr
+	// DirectWrite's tags are little-endian.
+	if failed(call(f.native, faceTryGetFontTable, uintptr(bits.ReverseBytes32(tag)), uintptr(unsafe.Pointer(&data)),
+		uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&tableContext)), uintptr(unsafe.Pointer(&exists)))) || exists == 0 {
+		return nil
+	}
+	defer call(f.native, faceReleaseFontTable, tableContext)
+	if data == nil || size == 0 {
+		return nil
+	}
+	return append([]byte(nil), unsafe.Slice(data, size)...)
+}

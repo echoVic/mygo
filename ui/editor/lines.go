@@ -373,13 +373,16 @@ func (ed *editor) toggleComment() bool {
 	spans := ed.selLines()
 	for _, sp := range spans {
 		minIndent := -1
-		all := true
+		// all is whether the lines are comments already, to take the prefix
+		// off: false for blank lines alone, which have none to take off.
+		all, any := true, false
 		for line := sp.from; line <= sp.to; line++ {
 			s := r.Line(line)
 			t := strings.TrimLeft(s, " \t")
 			if t == "" {
 				continue
 			}
+			any = true
 			if !strings.HasPrefix(t, prefix) {
 				all = false
 			}
@@ -387,6 +390,7 @@ func (ed *editor) toggleComment() bool {
 				minIndent = n
 			}
 		}
+		all = all && any
 		if minIndent < 0 {
 			minIndent = len(indentOf(r.Line(sp.from)))
 		}
@@ -460,6 +464,9 @@ func (ed *editor) manipulateLines(cmd Command) bool {
 	r := &ed.view.text
 	spans := ed.selLines()
 	if len(spans) == 1 && spans[0].from == spans[0].to {
+		if len(ed.sels) != 1 || !ed.sels[0].empty() {
+			return false
+		}
 		spans = []lineSpan{{0, r.LineCount() - 1}}
 	}
 	var edits []Edit

@@ -16,7 +16,7 @@ import (
 func TestCapture(t *testing.T) {
 	var took []screencapture.Source
 	listed := 0
-	m := &model{}
+	m := newModel()
 	m.capture = func(src screencapture.Source, what string) { took = append(took, src) }
 	m.list = func() { listed++ }
 	tt := ui.NewTester(m.view, 960, 640)
@@ -72,13 +72,14 @@ func TestCapture(t *testing.T) {
 // Where the system lists no windows, the window lets the user pick one.
 func TestNoList(t *testing.T) {
 	var took []screencapture.Source
-	m := &model{capture: func(src screencapture.Source, what string) { took = append(took, src) }}
+	m := newModel()
+	m.capture = func(src screencapture.Source, what string) { took = append(took, src) }
 	m.showWindows(nil, errors.ErrUnsupported)
 	tt := ui.NewTester(m.view, 960, 640)
 	if err := tt.Click("Pick a window"); err != nil {
 		t.Fatal(err)
 	}
-	if len(took) != 1 || !took[0].IsWindow() || m.err != nil {
-		t.Errorf("took %v, error %v: want a window picked, and no error", took, m.err)
+	if len(took) != 1 || !took[0].IsWindow() || m.err.Get() != "" {
+		t.Errorf("took %v, error %v: want a window picked, and no error", took, m.err.Get())
 	}
 }

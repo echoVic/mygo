@@ -19,8 +19,8 @@ func SourceLine(hash string) string { return "mygo:native " + Version + " " + ha
 
 // GenerateGo writes the Go side: the module's description, a constructor
 // per entry point and the values that call the implementation, which is
-// in the languages langs.
-func GenerateGo(m *Module, langs []string, minMacOS string) ([]byte, error) {
+// in the languages langs; sp are the platforms of its Swift.
+func GenerateGo(m *Module, langs []string, sp SwiftPlatforms) ([]byte, error) {
 	var b bytes.Buffer
 	g := &goGen{m: m, b: &b, w: newWire(m)}
 	fmt.Fprintf(&b, "%s// %s\n\npackage %s\n\nIMPORTS\n", goHeader, SourceLine(m.Hash), m.Package)
@@ -31,9 +31,16 @@ func GenerateGo(m *Module, langs []string, minMacOS string) ([]byte, error) {
 	for _, path := range slices.Sorted(maps.Keys(m.Deps)) {
 		deps = append(deps, fmt.Sprintf("%q", m.Deps[path].Name))
 	}
+	kotlin := ""
+	if slices.Contains(langs, "kotlin") {
+		kotlin = KotlinClass(m.ImportPath)
+	}
+	if !slices.Contains(langs, "swift") {
+		sp = SwiftPlatforms{}
+	}
 	fmt.Fprintf(&b, `
 // _module describes the module to the runtime.
-var _module = &_native.Module{Name: %q, Symbol: %q, Langs: []string{%s}, MinMacOS: %q, Dir: _dir(), Errors: []*_native.Error{%s}, Deps: []string{%s}}
+var _module = &_native.Module{Name: %q, Symbol: %q, Langs: []string{%s}, SwiftOS: []string{%s}, MinMacOS: %q, MinIOS: %q, Kotlin: %q, Dir: _dir(), Errors: []*_native.Error{%s}, Deps: []string{%s}}
 
 // _dir returns the package's directory when the binary knows it, where
 // mygo dev builds the implementation for go test and go run.
@@ -44,7 +51,7 @@ func _dir() string {
 	}
 	return _filepath.Dir(file)
 }
-`, m.Name, m.Package, quoteAll(langs), minMacOS, strings.Join(errs, ", "), strings.Join(deps, ", "))
+`, m.Name, m.Package, quoteAll(langs), quoteAll(sp.OS), sp.MinMacOS, sp.MinIOS, kotlin, strings.Join(errs, ", "), strings.Join(deps, ", "))
 	// The values of the platform's interfaces, which other modules wrap
 	// by name.
 	var wraps []string
@@ -332,17 +339,18 @@ func (g *goGen) method(it *Interface, m *Method) {
 		if len(funcs) > 0 {
 			funcList = "[]uint64{" + strings.Join(funcs, ", ") + "}"
 		}
-		prepare := "func() (*_native.Encoder, []uint64) {\n"
+		var prepare strings.Builder
+		prepare.WriteString("func() (*_native.Encoder, []uint64) {\n")
 		for _, s := range pre {
-			prepare += s + "\n"
+			prepare.WriteString(s + "\n")
 		}
-		prepare += encode + "return " + args + ", " + funcList + "\n}"
+		prepare.WriteString(encode + "return " + args + ", " + funcList + "\n}")
 		T := g.w.goType(ref{m.Result, g.m})
 		dec := g.w.goDec(ref{m.Result, g.m})
 		if m.Result.Kind == InterfaceType {
 			dec = wrapName(m.Result) + "(" + dec + ")"
 		}
-		expr := fmt.Sprintf("_native.Stream(_ctx, _x.NativeObject(), %q, %s, %s, func(_d *_native.Decoder) %s { return %s }%s)", sym, flags, prepare, T, dec, prefixComma(keep))
+		expr := fmt.Sprintf("_native.Stream(_ctx, _x.NativeObject(), %q, %s, %s, func(_d *_native.Decoder) %s { return %s }%s)", sym, flags, prepare.String(), T, dec, prefixComma(keep))
 		if m.Stream == 1 {
 			expr = "_native.Seq(" + expr + ")"
 		}
@@ -367,6 +375,10 @@ func (g *goGen) method(it *Interface, m *Method) {
 	call := fmt.Sprintf("_x.NativeObject().Call(%q, %s, %s)", sym, flags, args)
 	if m.Ctx {
 		call = fmt.Sprintf("_x.NativeObject().CallContext(_ctx, %q, %s, %s)", sym, flags, args)
+		if m.Result != nil && m.Result.Kind == InterfaceType {
+			// The object a canceled call made anyway closes.
+			call = fmt.Sprintf("_x.NativeObject().CallContextLate(_ctx, %q, %s, %s, func(_d *_native.Decoder) { _native.Drop(%s(_d.Uint())) })", sym, flags, args, wrapName(m.Result))
+		}
 	}
 	ret := func(v string) string {
 		if m.Err {

@@ -1,10 +1,11 @@
 # SQLite
 
 The SQLite plugin provides local databases to web pages and Go, including
-native UI apps. Its SQLite is a [native module](../native-modules.md)
-written in Zig, published prebuilt for each platform, so apps build
-without cgo, a C compiler or Zig. It supports macOS, Linux and Windows on
-amd64 and arm64.
+native UI apps. Its SQLite is a [native module](../native-modules.md):
+Zig on desktops, published prebuilt for each platform, so apps build
+without cgo, a C compiler or Zig; Swift on iOS and Kotlin with C on
+Android, which build with the app. It supports macOS, Linux and Windows on
+amd64 and arm64, iOS 16 and later, and Android.
 
 ## Using the page plugin
 
@@ -144,6 +145,34 @@ caller, who must call `Close`. `sqlite.Error` exposes the primary and
 extended SQLite error codes; closed connections return `sqlite.ErrClosed`,
 and canceled operations return their context error.
 
+When a write depends on what a transaction reads first, `TransactionFunc`
+runs a Go function in one transaction:
+
+```go
+err = db.TransactionFunc(ctx, func(tx *sqlite.Tx) error {
+    rows, err := tx.Query("SELECT count(*) FROM notes")
+    if err != nil { return err }
+    if rows.Values[0][0].(int64) >= 100 {
+        return errTooManyNotes // rolls back, and TransactionFunc returns it
+    }
+    _, err = tx.Execute("INSERT INTO notes VALUES (?)", "third")
+    return err
+})
+```
+
+Like `Transaction`, it uses `BEGIN IMMEDIATE` and holds the connection
+while the function runs, so no other connection writes between its reads
+and its writes. It commits when the function returns nil. When the
+function returns an error, including a statement's that it passes on, it
+rolls back and returns that error as it was; canceling the context rolls
+back and returns the context's error, and a panic in the function rolls
+back and goes on. `tx.Execute` and `tx.Query` work like the connection's,
+read the transaction's own writes and reject transaction control; once the
+function returns, they return `sqlite.ErrTxDone`. Use `tx` inside the
+function, as the connection's own methods wait for the transaction to end,
+and keep the function short: other connections' writes wait for it. The
+page client has the batch `transaction` only.
+
 <!-- repository-only:start -->
 
 ## Building and shipping
@@ -154,6 +183,15 @@ amalgamation, which `zig/build.zig.zon` pins by hash. `mygo dev` and
 `mygo build` put the module's library for the platform among the app's
 resources, signed with the app on macOS, and `go run` and `go test` of an
 app download it. Packaged apps never download native code at run time.
+
+Phones run the same SQLite, 3.53.4 with the same options, built with the
+app ([phones](../native-modules.md#phones)). On iOS its Swift links it
+from `CSQLite.xcframework`, which `swift/build-xcframework.sh` builds from
+the amalgamation and the release `native-sqlitecore` holds, pinned by its
+checksum in `Package.swift`: the system's SQLite is older on older iOS,
+and has other options. On Android its Kotlin calls it through C that CMake
+builds from the amalgamation, pinned by its SHA-256, which needs CMake
+from the Android SDK Manager.
 
 In this repository, the module is built from its sources, with Zig 0.16.0:
 

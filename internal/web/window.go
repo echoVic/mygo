@@ -23,6 +23,9 @@ type window struct {
 	focused bool
 	closed  bool
 	full    bool
+	// embedded is of a window in the page's element #mygo, among the
+	// page's own content, rather than filling the page.
+	embedded bool
 }
 
 // css is the style sheet of windows, added to the page once.
@@ -44,12 +47,13 @@ func newWindow(b *Backend, o *platform.WindowOptions, h platform.WindowHandler) 
 		doc.Get("head").Call("appendChild", style)
 	}
 	parent := doc.Call("getElementById", "mygo")
-	if parent.IsNull() {
+	embedded := !parent.IsNull()
+	if !embedded {
 		parent = doc.Get("body")
 	} else if js.Global().Call("getComputedStyle", parent).Get("position").String() == "static" {
 		parent.Get("style").Set("position", "relative")
 	}
-	w := &window{b: b, h: h, opts: o, title: o.Title, full: o.FullScreen}
+	w := &window{b: b, h: h, opts: o, title: o.Title, full: o.FullScreen, embedded: embedded}
 	w.el = doc.Call("createElement", "div")
 	w.el.Set("className", "mygo-window")
 	w.el.Get("style").Set("display", "none")
@@ -128,6 +132,7 @@ func (w *window) SetActiveAppearance(bool)                   {}
 func (w *window) SetWindowButtonsTheme(string)               {}
 func (w *window) SetProgressBar(string, float64)             {}
 func (w *window) FlashFrame(bool)                            {}
+func (w *window) SetAspectRatio(float64)                     {}
 func (w *window) SetSkipTaskbar(bool)                        {}
 func (w *window) SetVisibleOnAllWorkspaces(bool)             {}
 func (w *window) SetIcon([]byte) error                       { return errUnsupported }
@@ -154,8 +159,18 @@ func (w *window) ShowInactive() {
 	}
 	w.visible = true
 	w.el.Get("style").Set("display", "")
+	dropLoading()
 	w.s.measure()
 	w.s.RequestFrame()
+}
+
+// dropLoading removes the spinner of mygo build's page (#mygo-loading)
+// once a window shows: under it the spinner would keep turning, and
+// screen readers would read the page as loading.
+func dropLoading() {
+	if l := js.Global().Get("document").Call("getElementById", "mygo-loading"); !l.IsNull() {
+		l.Call("remove")
+	}
 }
 
 func (w *window) Hide() {
@@ -184,12 +199,12 @@ func (w *window) SetFullScreen(v bool) {
 	doc := js.Global().Get("document")
 	if v {
 		if fn := w.el.Get("requestFullscreen"); fn.Type() == js.TypeFunction {
-			w.el.Call("requestFullscreen").Call("catch", js.Global().Get("Function").New(""))
+			ignoreRejection(w.el.Call("requestFullscreen"))
 		}
 		w.h.EnteredFullScreen()
 	} else {
 		if !doc.Get("fullscreenElement").IsNull() {
-			doc.Call("exitFullscreen").Call("catch", js.Global().Get("Function").New(""))
+			ignoreRejection(doc.Call("exitFullscreen"))
 		}
 		w.h.LeftFullScreen()
 	}
@@ -240,6 +255,10 @@ func (w *window) GPUProcessID() int                                        { ret
 func (w *window) IsAudible() bool                                          { return false }
 func (w *window) SetAudioMuted(bool)                                       {}
 func (w *window) IsAudioMuted() bool                                       { return false }
+func (w *window) SetMemoryTarget(platform.MemoryTarget)                    {}
+func (w *window) Suspend(cb func(error))                                   { cb(platform.ErrUnsupported) }
+func (w *window) Resume()                                                  {}
+func (w *window) IsSuspended() bool                                        { return false }
 func (w *window) TogglePictureInPicture()                                  {}
 func (w *window) PictureInPictureActive(cb func(bool))                     { cb(false) }
 func (w *window) SessionState() []byte                                     { return nil }

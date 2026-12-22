@@ -60,7 +60,12 @@ func isGenerated(path string) bool {
 	if err != nil {
 		return false
 	}
-	return bytes.HasPrefix(data, []byte(goHeader))
+	prefix := strings.TrimSuffix(goHeader, "\n")
+	if !bytes.HasPrefix(data, []byte(prefix)) {
+		return false
+	}
+	rest := data[len(prefix):]
+	return bytes.HasPrefix(rest, []byte("\n")) || bytes.HasPrefix(rest, []byte("\r\n"))
 }
 
 type loader struct {
@@ -153,6 +158,7 @@ func load(dir string, loaded map[string]*Module, loading []string) (*Module, err
 		return nil, fmt.Errorf("%s has no Go files: declare the module's interface there, with //mygo:native", dir)
 	}
 	l.m.Name = UpperCamel(l.m.Package)
+	l.m.ImportPath = modulePath(abs)
 	l.files = files
 	for _, f := range files {
 		l.collect(f)

@@ -1,15 +1,21 @@
-//go:build linux && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64) && !android
 
 package text
 
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
+
+	"golang.org/x/image/font/gofont/gomedium"
+	"golang.org/x/image/font/gofont/gomediumitalic"
+	"golang.org/x/image/font/gofont/gomonobolditalic"
+	"golang.org/x/image/font/gofont/goregular"
 )
 
 // Punctuation and full-width forms in a language that writes Han get the
@@ -143,9 +149,7 @@ func TestWriteCacheFileConcurrent(t *testing.T) {
 		var wg sync.WaitGroup
 		errs := make([]error, 16)
 		for i := range errs {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				if err := writeCacheFile(dir, path, data); err != nil {
 					errs[i] = err
 					return
@@ -155,7 +159,7 @@ func TestWriteCacheFileConcurrent(t *testing.T) {
 					err = fmt.Errorf("read %d bytes, not the font's %d", len(got), len(data))
 				}
 				errs[i] = err
-			}()
+			})
 		}
 		wg.Wait()
 		for i, err := range errs {
@@ -180,6 +184,109 @@ func TestWriteCacheFileConcurrent(t *testing.T) {
 	}
 }
 
+// Engines share fontconfig's current configuration: a font every engine
+// registers, as each Tester's does the app's, is added to it once, not
+// once an engine, which grew it and slowed each Tester more than the one
+// before (#1944). Each engine still lays out with the font, one that has
+// laid out text before registering it too. Go Mono is monospaced, so
+// "iiiiiiii" is as wide as "mmmmmmmm" only in it.
+func TestPangoRegisterAddsFileOnce(t *testing.T) {
+	if _, err := newPango(); err != nil {
+		t.Skip(err)
+	}
+	l := &pangoLib
+	if l.fcConfigAppFontAddFile == nil || l.fcFontSetAdd == nil || l.fontMapConfigChanged == nil {
+		t.Skip("no fontconfig or PangoFT2")
+	}
+	const family = "MyGo Test Once Mono"
+	faces := func() int32 {
+		set := l.fcConfigGetFonts(l.fcConfigGetCurrent(), fcSetApplication)
+		if set == nil {
+			return 0
+		}
+		return set.nfont
+	}
+	monospaced := func(s *System) bool {
+		width := func(text string) float32 {
+			return s.Layout(Params{Text: text, Style: Style{Size: 20, Family: family}}).Lines[0].Width
+		}
+		i, m := width("iiiiiiii"), width("mmmmmmmm")
+		return i > m-0.5 && i < m+0.5
+	}
+	if err := newSystem().RegisterFont(gomonobolditalic.TTF, family); err != nil {
+		t.Fatal(err)
+	}
+	want := faces()
+	for i := range 3 {
+		s := newSystem()
+		s.Layout(Params{Text: "Hello", Style: Style{Size: 20}})
+		if err := s.RegisterFont(gomonobolditalic.TTF, family); err != nil {
+			t.Fatal(err)
+		}
+		if got := faces(); got != want {
+			t.Errorf("engine %d: %d faces of the app's fonts in fontconfig, want %d", i+2, got, want)
+		}
+		if !monospaced(s) {
+			t.Errorf("engine %d: text does not use the registered font", i+2)
+		}
+	}
+}
+
+// The faces of the app's fonts whose own family the app gives other files
+// (takeFamilies) are the process's, edited once: an engine registering the
+// same fonts after, as each Tester's does, leaves them as they are, rather
+// than edit them again while another engine may match fonts against them.
+func TestPangoRegisterLeavesEditedFacesAlone(t *testing.T) {
+	if _, err := newPango(); err != nil {
+		t.Skip(err)
+	}
+	l := &pangoLib
+	if l.fcConfigAppFontAddFile == nil || l.fcFontSetAdd == nil || l.fontMapConfigChanged == nil || l.fcPatternDel == nil {
+		t.Skip("no fontconfig or PangoFT2")
+	}
+	register := func(s *System) {
+		t.Helper()
+		// The italic face's own family, Go Medium, goes to the upright, as
+		// in TestRegisterFontUnderOwnFamily.
+		if err := s.RegisterFont(gomediumitalic.TTF, "MyGo Test Given Medium Italic"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RegisterFont(gomedium.TTF, "Go Medium"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	width := func(s *System, family string, italic bool) float32 {
+		return s.Layout(Params{Text: "The quick brown fox jumps over the lazy dog", Style: Style{Size: 40, Family: family, Weight: 500, Italic: italic}}).Width
+	}
+	first := newSystem()
+	register(first)
+	upright, italic := width(first, "Go Medium", false), width(first, "MyGo Test Given Medium Italic", true)
+	if upright == italic {
+		t.Fatalf("Go Medium's faces are alike: %v", upright)
+	}
+
+	del := l.fcPatternDel
+	t.Cleanup(func() { l.fcPatternDel = del })
+	var dels int
+	l.fcPatternDel = func(pattern uintptr, object string) int32 {
+		dels++
+		return del(pattern, object)
+	}
+	for i := range 3 {
+		s := newSystem()
+		register(s)
+		if dels != 0 {
+			t.Fatalf("engine %d edited the faces of the app's fonts again: %d deletions", i+2, dels)
+		}
+		if got := width(s, "Go Medium", true); got == italic {
+			t.Errorf("engine %d: Go Medium, italic: width %v, the face registered under another family", i+2, got)
+		}
+		if got := width(s, "MyGo Test Given Medium Italic", true); got != italic {
+			t.Errorf("engine %d: MyGo Test Given Medium Italic: width %v, want %v", i+2, got, italic)
+		}
+	}
+}
+
 // lcdFilterRule gives subpixel glyphs FreeType's LCD filter where
 // fontconfig names no filter, as cairo 1.17 and later do by default, and
 // keeps a filter fontconfig names (#1025).
@@ -196,11 +303,11 @@ func TestLCDFilterRule(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.setFontRendering("subpixel", "slight", "rgb")
+		e.setFontRendering(fontRendering{antialias: "subpixel", hinting: "slight", subpixels: "rgb"})
 		var out []byte
 		for _, r := range e.shape([]rune("Illumination 测试"), Style{Family: "sans-serif", Size: 13}, nil, 0, false, false)[0].runs {
 			for _, g := range r.glyphs {
-				if b := e.draw(r.font, g.ID, 1, 0, true); b.pix != nil {
+				if b := e.draw(r.font, g.ID, 1, 0, true, true); b.pix != nil {
 					if !b.subpixel {
 						t.Fatal("glyph not drawn with subpixel antialiasing")
 					}
@@ -264,7 +371,7 @@ func TestGrayGlyphsWhereFontconfigAsksForSubpixels(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.setFontRendering(r[0], r[1], r[2])
+		e.setFontRendering(fontRendering{antialias: r[0], hinting: r[1], subpixels: r[2]})
 		_, subpixel := e.textParams()
 		drawn := 0
 		for _, run := range e.shape([]rune("Candle 显示右侧边栏"), Style{Family: "sans-serif", Size: 13}, nil, 0, false, false)[0].runs {
@@ -303,7 +410,7 @@ func TestGrayscaleFontPreservesColorGlyphs(t *testing.T) {
 	if !found {
 		t.Skip("needs Noto Color Emoji")
 	}
-	e.setFontRendering("gray", "slight", "rgb")
+	e.setFontRendering(fontRendering{antialias: "gray", hinting: "slight", subpixels: "rgb"})
 	drawn := 0
 	for _, run := range e.shape([]rune("😀"), Style{Family: "Noto Color Emoji", Size: 20}, nil, 0, false, false)[0].runs {
 		for _, g := range run.glyphs {
@@ -319,5 +426,98 @@ func TestGrayscaleFontPreservesColorGlyphs(t *testing.T) {
 	}
 	if drawn == 0 {
 		t.Fatal("no emoji glyphs drawn")
+	}
+}
+
+// A bitmap emoji font's glyphs are as big as the text's: fontconfig
+// scales its one strike (109 pixels in Noto Color Emoji) with a matrix,
+// and the Font's size is the em the glyphs are drawn at, not the strike's
+// (#3729).
+func TestBitmapEmojiFontSize(t *testing.T) {
+	e, err := newPango()
+	if err != nil {
+		t.Skip(err)
+	}
+	found := false
+	for _, f := range e.fontMapFamilies() {
+		if f.Name == "Noto Color Emoji" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Skip("needs Noto Color Emoji")
+	}
+	for _, style := range []Style{
+		{Family: "Noto Color Emoji", Size: 16},
+		{Family: "monospace", Size: 14},  // the emoji a fallback
+		{Family: "sans-serif", Size: 31}, // a size no strike has
+	} {
+		emoji := false
+		for _, run := range e.shape([]rune("(✅ Done)"), style, nil, 0, false, false)[0].runs {
+			if run.font == nil {
+				continue
+			}
+			if got := run.font.Size; math.Abs(float64(got-style.Size)) > 0.01 {
+				t.Errorf("%s %g: run at %d has font size %g", style.Family, style.Size, run.start, got)
+			}
+			if len(run.glyphs) > 0 && run.glyphs[0].Cluster == 1 {
+				emoji = true
+				if f := run.font; f.Ascent > style.Size*1.5 {
+					t.Errorf("%s %g: emoji ascent %g", style.Family, style.Size, f.Ascent)
+				}
+			}
+		}
+		if !emoji {
+			t.Errorf("%s: no run starts at the emoji", style.Family)
+		}
+	}
+}
+
+// Text is laid out with unhinted metrics, its glyphs where they fall, as
+// GTK 4 lays out labels by default, so that it measures as on the other
+// platforms; where the desktop asks for hinted metrics, as GTK 3 did,
+// advances and line heights are whole pixels (#4137).
+func TestUnhintedMetricsByDefault(t *testing.T) {
+	const family = "MyGo Test Metrics"
+	whole := func(v float32) bool { return v == float32(math.Round(float64(v))) }
+	measure := func(s *System) (w, h float32, advances []float32) {
+		l := s.Layout(Params{Text: "Cancel", Style: Style{Size: 14, Family: family}})
+		for _, g := range l.Lines[0].Glyphs {
+			advances = append(advances, g.Advance)
+		}
+		return l.Width, l.Height, advances
+	}
+	s := newSystem()
+	if err := s.RegisterFont(goregular.TTF, family); err != nil {
+		t.Fatal(err)
+	}
+	w, h, advances := measure(s)
+	if whole(w) && whole(h) {
+		t.Errorf("Cancel at 14 px measures %v×%v by default: whole pixels", w, h)
+	}
+	fractional := 0
+	for _, a := range advances {
+		if !whole(a) {
+			fractional++
+		}
+	}
+	if fractional == 0 {
+		t.Errorf("advances %v by default: all whole pixels", advances)
+	}
+	s.SetFontRendering("gray", "slight", "", true)
+	w, h, advances = measure(s)
+	if !whole(w) || !whole(h) {
+		t.Errorf("Cancel at 14 px measures %v×%v with hinted metrics", w, h)
+	}
+	for _, a := range advances {
+		if !whole(a) {
+			t.Errorf("advances %v with hinted metrics", advances)
+			break
+		}
+	}
+	s.SetFontRendering("gray", "slight", "", false)
+	if w2, h2, _ := measure(s); whole(w2) && whole(h2) {
+		t.Errorf("Cancel at 14 px measures %v×%v once metrics are unhinted again", w2, h2)
 	}
 }

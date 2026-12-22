@@ -1,6 +1,6 @@
 # SQLite
 
-SQLite 插件为网页和 Go 提供本地数据库，包括原生 UI 应用。它的 SQLite 是一个用 Zig 编写的[原生模块](../native-modules.md)，按平台发布预构建版本，所以应用构建时不需要 cgo、C 编译器或 Zig。它支持 macOS、Linux 和 Windows 上的 amd64 与 arm64。
+SQLite 插件为网页和 Go 提供本地数据库，包括原生 UI 应用。它的 SQLite 是一个[原生模块](../native-modules.md)：在桌面上用 Zig 编写，按平台发布预构建版本，所以应用构建时不需要 cgo、C 编译器或 Zig；在 iOS 上用 Swift、在 Android 上用带 C 的 Kotlin 编写，随应用一起构建。它支持 macOS、Linux 和 Windows 上的 amd64 与 arm64，iOS 16 及以上，以及 Android。
 
 ## 使用页面插件
 
@@ -98,11 +98,29 @@ rows, err := db.Query(ctx, "SELECT title FROM notes")
 
 Go 的 `Open` 直接接受路径；其父目录必须存在。连接可以从任何 goroutine 安全使用。连接的生命周期由 Go 调用者管理，调用者必须调用 `Close`。`sqlite.Error` 暴露 SQLite 的主要错误码和扩展错误码；已关闭的连接返回 `sqlite.ErrClosed`，被取消的操作返回各自的上下文错误。
 
+当写入取决于事务先读到的内容时，`TransactionFunc` 在一个事务中运行一个 Go 函数：
+
+```go
+err = db.TransactionFunc(ctx, func(tx *sqlite.Tx) error {
+    rows, err := tx.Query("SELECT count(*) FROM notes")
+    if err != nil { return err }
+    if rows.Values[0][0].(int64) >= 100 {
+        return errTooManyNotes // rolls back, and TransactionFunc returns it
+    }
+    _, err = tx.Execute("INSERT INTO notes VALUES (?)", "third")
+    return err
+})
+```
+
+和 `Transaction` 一样，它使用 `BEGIN IMMEDIATE`，并在函数运行期间保持连接，因此在它的读取和写入之间，没有其他连接能写入。函数返回 nil 时它会提交。函数返回错误时（包括函数原样传出的语句错误），它会回滚，并原样返回该错误；取消上下文会回滚并返回上下文的错误；函数中的 panic 会回滚，然后继续 panic。`tx.Execute` 和 `tx.Query` 与连接的同名方法用法相同，能读到事务自己的写入，并拒绝事务控制语句；函数返回之后，它们返回 `sqlite.ErrTxDone`。在函数内使用 `tx`，因为连接自己的方法会等待事务结束；并让函数保持简短：其他连接的写入会等待它。页面客户端只有批次形式的 `transaction`。
+
 <!-- repository-only:start -->
 
 ## 构建与发布
 
 SQLite 在原生模块 `plugins/sqlite/internal/sqlitecore` 中运行：一个 Go 接口 `Engine`，其 Zig 实现通过编译 SQLite 的合并源码（amalgamation）来实现该接口，`zig/build.zig.zon` 用哈希固定这份源码。`mygo dev` 和 `mygo build` 把该平台的模块库放进应用的资源中，在 macOS 上与应用一起签名；应用的 `go run` 和 `go test` 则会下载它。打包的应用从不在运行时下载原生代码。
+
+手机运行的是同一个 SQLite，版本为 3.53.4，编译选项相同，随应用一起构建（[手机](../native-modules.md#手机)）。在 iOS 上，它的 Swift 从 `CSQLite.xcframework` 链接 SQLite：这个 XCFramework 由 `swift/build-xcframework.sh` 从合并源码构建，存放在发布版本 `native-sqlitecore` 中，由 `Package.swift` 中的校验和固定。系统自带的 SQLite 在较旧的 iOS 上版本更旧，编译选项也不同。在 Android 上，它的 Kotlin 通过 CMake 从合并源码构建的 C 调用 SQLite，合并源码由 SHA-256 固定，需要 Android SDK Manager 中的 CMake。
 
 在这个仓库中，模块用 Zig 0.16.0 从源代码构建：
 

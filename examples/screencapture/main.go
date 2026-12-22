@@ -17,140 +17,180 @@ import (
 	"fmt"
 	"image"
 	"log"
+	"slices"
+	"strconv"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/screencapture"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+// shot is what Capture took, and what it shows.
+type shot struct {
+	bitmap *ui.Bitmap
+	size   image.Point
+	what   string
+}
 
 // model is the state the window shows, and how it reaches the screen,
 // which the test replaces.
 type model struct {
-	wins   []screencapture.Window
-	listed bool
+	wins   *ui.Signal[[]screencapture.Window]
+	listed *ui.Signal[bool]
 	// noList is set where the system lists no windows, and lets the user
 	// pick one instead.
-	noList bool
-	shot   *ui.Bitmap
-	size   image.Point
-	what   string // what shot shows
-	err    error
-	busy   bool
+	noList *ui.Signal[bool]
+	shot   *ui.Signal[shot]
+	err    *ui.Signal[string]
+	busy   *ui.Signal[bool]
 
 	capture func(src screencapture.Source, what string)
 	list    func()
 }
 
-func (m *model) view(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Fill().Children(func() {
-		ui.Row(c).Padding(16, 16, 8).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(4).Children(func() {
-				ui.Text(c, "Screen capture").FontSize(20).Bold()
-				ui.Text(c, "Take the main display, or list the windows on the screen and take one.").
-					TextColor(t.TextMuted)
+func newModel() *model {
+	return &model{
+		wins:   ui.NewSignalFunc[[]screencapture.Window](nil, slices.Equal),
+		listed: ui.NewSignal(false),
+		noList: ui.NewSignal(false),
+		shot:   ui.NewSignal(shot{}),
+		err:    ui.NewSignal(""),
+		busy:   ui.NewSignal(false),
+	}
+}
+
+var (
+	page    = s.Of(s.Width(s.Fill), s.Height(s.Fill))
+	header  = s.Of(s.Direction(s.Horizontal), s.Padding(16, 16, 8, 16), s.Gap(8), s.Align(s.Center))
+	intro   = s.Of(s.Grow(1), s.Gap(4))
+	title   = s.Of(s.FontSize(20), s.FontWeight(s.Bold))
+	muted   = s.TextColor(s.Palette.TextMuted)
+	small   = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	failed  = s.Of(s.TextColor(s.Palette.Danger), s.Padding(0, 16))
+	body    = s.Of(s.Direction(s.Horizontal), s.Grow(1), s.Gap(12), s.Padding(8, 16, 16, 16), s.Align(s.Stretch))
+	sidebar = s.Of(s.Width(300), s.Shrink(0), s.Gap(8))
+	preview = s.Of(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(6))
+	empty   = s.Of(s.Grow(1), s.Align(s.Center), s.Justify(s.Center))
+	card    = s.Of(s.Direction(s.Horizontal), s.Gap(8), s.Padding(8, 10), s.Align(s.Center), s.Radius(8),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
+	cardText = s.Of(s.Grow(1), s.Shrink(1), s.Gap(2))
+	name     = s.Of(s.FontWeight(s.Bold), s.MaxLines(1))
+	where    = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+)
+
+func (m *model) view() {
+	ui.Column().Style(page).Children(func() {
+		ui.Row().Style(header).Children(func() {
+			ui.Column().Style(intro).Children(func() {
+				ui.Text("Screen capture").Style(title)
+				ui.Text("Take the main display, or list the windows on the screen and take one.").Style(muted)
 			})
-			if ui.Button(c.Key("list"), "List windows").Disabled(m.busy).Clicked() {
-				m.busy = true
+			ui.Button("List windows").Disabled(m.busy).OnClick(func() {
+				m.busy.Set(true)
 				m.list()
-			}
-			if ui.PrimaryButton(c.Key("display"), "Take the display").Disabled(m.busy).Clicked() {
-				m.busy = true
-				m.capture(screencapture.Source{}, "The main display")
-			}
-		})
-		if m.err != nil {
-			ui.Text(c, m.err.Error()).TextColor(t.Danger).PaddingX(16)
-		}
-		ui.Row(c).Grow(1).Gap(12).Padding(8, 16, 16).AlignItems(ui.Stretch).Children(func() {
-			ui.Scroll(c).Width(300).Children(func() {
-				ui.Column(c).Gap(8).Children(func() { m.windowsView(c) })
 			})
-			ui.Column(c).Grow(1).Gap(6).Children(func() {
-				if m.shot == nil {
-					ui.Column(c).Grow(1).Center().Children(func() {
-						ui.Text(c, "Nothing taken yet.").TextColor(t.TextMuted)
-					})
-					return
-				}
-				ui.Text(c, fmt.Sprintf("%s, %d×%d pixels", m.what, m.size.X, m.size.Y)).
-					FontSize(12).TextColor(t.TextMuted)
-				ui.Image(c, m.shot).Fit(ui.Contain).Grow(1).Label(m.what)
+			ui.PrimaryButton("Take the display").Disabled(m.busy).OnClick(func() {
+				m.busy.Set(true)
+				m.capture(screencapture.Source{}, "The main display")
+			})
+		})
+		ui.Show(func() bool { return m.err.Get() != "" }, func() {
+			ui.Text(m.err).Style(failed)
+		})
+		ui.Row().Style(body).Children(func() {
+			ui.ScrollView().Style(sidebar).Children(m.windowsView)
+			ui.Column().Style(preview).Children(func() {
+				ui.Dynamic(func() {
+					sh := m.shot.Get()
+					if sh.bitmap == nil {
+						ui.Column().Style(empty).Children(func() {
+							ui.Text("Nothing taken yet.").Style(muted)
+						})
+						return
+					}
+					ui.Text(fmt.Sprintf("%s, %d×%d pixels", sh.what, sh.size.X, sh.size.Y)).Style(small)
+					ui.Image(sh.bitmap).Fit(ui.Contain).Label(sh.what).Style(s.Grow(1), s.Basis(0), s.MinHeight(0), s.Width(s.Fill))
+				})
 			})
 		})
 	})
 }
 
 // windowsView lists the windows, each with a button that takes it.
-func (m *model) windowsView(c *ui.Context) {
-	t := c.Theme()
-	switch {
-	case m.noList:
-		ui.Text(c, "This system lists no windows: its desktop lets you pick the one to take.").
-			TextColor(t.TextMuted)
-		if ui.Button(c.Key("pick"), "Pick a window").Disabled(m.busy).Clicked() {
-			m.busy = true
-			m.capture(screencapture.WindowSource(0), "The window picked")
-		}
-		return
-	case !m.listed:
-		ui.Text(c, "No windows listed yet.").TextColor(t.TextMuted)
-		return
-	case len(m.wins) == 0:
-		ui.Text(c, "No windows on the screen.").TextColor(t.TextMuted)
-		return
-	}
-	for _, w := range m.wins {
-		name := w.Title
-		if name == "" {
-			name = w.App
-		}
-		b := w.Bounds
-		ui.Row(c).Gap(8).Padding(8, 10).AlignItems(ui.Center).Radius(t.Radius).
-			Background(t.Surface).Border(1, t.Border).Children(func() {
-			ui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
-				ui.Text(c, name).Bold().SingleLine()
-				ui.Text(c, fmt.Sprintf("%s · %d, %d · %d×%d", w.App, b.X, b.Y, b.Width, b.Height)).
-					FontSize(12).TextColor(t.TextMuted).SingleLine()
+func (m *model) windowsView() {
+	ui.Dynamic(func() {
+		switch {
+		case m.noList.Get():
+			ui.Text("This system lists no windows: its desktop lets you pick the one to take.").Style(muted)
+			ui.Button("Pick a window").Disabled(m.busy).OnClick(func() {
+				m.busy.Set(true)
+				m.capture(screencapture.WindowSource(0), "The window picked")
 			})
-			if ui.Button(c.Key(w.ID), "Take").Label("Take " + name).Disabled(m.busy).Clicked() {
-				m.busy = true
-				m.capture(w.Source(), name)
-			}
-		})
+		case !m.listed.Get():
+			ui.Text("No windows listed yet.").Style(muted)
+		case len(m.wins.Get()) == 0:
+			ui.Text("No windows on the screen.").Style(muted)
+		default:
+			ui.For(m.wins, func(w screencapture.Window) uint64 { return w.ID }, m.windowView)
+		}
+	})
+}
+
+// windowView is a window of the list, with a button that takes it.
+func (m *model) windowView(w screencapture.Window) {
+	title := w.Title
+	if title == "" {
+		title = w.App
 	}
+	b := w.Bounds
+	ui.Row().Style(card).Children(func() {
+		ui.Column().Style(cardText).Children(func() {
+			ui.Text(title).Style(name)
+			ui.Text(fmt.Sprintf("%s · %d, %d · %d×%d", w.App, b.X, b.Y, b.Width, b.Height)).Style(where)
+		})
+		ui.Button("Take").Label("Take " + title).Key(strconv.FormatUint(w.ID, 10)).Disabled(m.busy).OnClick(func() {
+			m.busy.Set(true)
+			m.capture(w.Source(), title)
+		})
+	})
 }
 
 // showWindows shows the windows Windows found, or why it found none.
 func (m *model) showWindows(wins []screencapture.Window, err error) {
-	m.busy = false
+	m.busy.Set(false)
 	if errors.Is(err, errors.ErrUnsupported) {
-		m.noList, m.err = true, nil
+		m.noList.Set(true)
+		m.err.Set("")
 		return
 	}
-	m.wins, m.listed, m.err = wins, err == nil, explain(err)
+	m.wins.Set(wins)
+	m.listed.Set(err == nil)
+	m.err.Set(explain(err))
 }
 
 // show shows what Capture took, or why it took nothing.
 func (m *model) show(img *image.RGBA, what string, err error) {
-	m.busy = false
-	if err != nil {
-		m.err = explain(err)
-		return
+	m.busy.Set(false)
+	m.err.Set(explain(err))
+	if err == nil {
+		m.shot.Set(shot{ui.NewBitmap(img), img.Rect.Size(), what})
 	}
-	m.shot, m.size, m.what, m.err = ui.NewBitmap(img), img.Rect.Size(), what, nil
 }
 
-// explain says what the user can do about an error.
-func explain(err error) error {
-	if errors.Is(err, screencapture.ErrDenied) {
-		return fmt.Errorf("%w: allow Screen Recording in the system's settings, and start the app again", err)
+// explain says what the user can do about an error, "" for none.
+func explain(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, screencapture.ErrDenied):
+		return err.Error() + ": allow Screen Recording in the system's settings, and start the app again"
 	}
-	return err
+	return err.Error()
 }
 
 func main() {
-	m := &model{}
+	m := newModel()
 	var win *mygo.Window
 	m.capture = func(src screencapture.Source, what string) {
 		go func() {

@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios
 
 package darwin
 
@@ -7,6 +7,7 @@ import (
 	"image"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -19,6 +20,9 @@ import (
 
 // The functions in this file drive native UI the way a user would, for the
 // GUI tests in internal/e2e. They must run on the main thread.
+
+// TestAppStore reports whether the GUI tests run without private selectors.
+const TestAppStore = appStore
 
 // TestPerformMenuItem activates an item of the application menu, found by
 // the titles along its path, e.g. TestPerformMenuItem("File", "New").
@@ -95,7 +99,10 @@ func TestPerformKeyEquivalent(key string, shift bool) bool {
 	withPool(func() {
 		flags := uint(1 << 20)
 		if shift {
+			// The characters of a shifted press are shifted, as AppKit
+			// gives them.
 			flags |= 1 << 17
+			key = strings.ToUpper(key)
 		}
 		ev := msgKeyEvent(class("NSEvent"), sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
 			10 /* NSEventTypeKeyDown */, NSPoint{}, flags, 0, 0, 0, nsString(key), nsString(key), false, 0)
@@ -109,6 +116,34 @@ func TestPerformKeyEquivalent(key string, shift bool) bool {
 func TestOnScreen(handle uintptr) bool {
 	const occlusionStateVisible = 1 << 1
 	return sendInt(id(handle), "occlusionState")&occlusionStateVisible != 0
+}
+
+// TestOrderedIn reports whether a window is ordered in, as AppKit has it
+// at once, before the window server shows it (TestOnScreen).
+func TestOrderedIn(handle uintptr) bool {
+	return sendBool(id(handle), "isVisible")
+}
+
+// TestMetalDrawableSize returns the size of the drawables of the
+// CAMetalLayer the GPU renderer draws a window's surface into, a pixel
+// while it gave them back, and whether it has one.
+func TestMetalDrawableSize(handle uintptr) (width, height float64, ok bool) {
+	w := theBackend.byNSWindow[id(handle)]
+	if w == nil || w.surface == nil {
+		return 0, 0, false
+	}
+	l := w.surface.metalLayer()
+	if l == 0 {
+		return 0, 0, false
+	}
+	s := msgSize(l, sel("drawableSize"))
+	return s.Width, s.Height, true
+}
+
+// TestPerformClose closes a window as its close button does, which asks
+// the delegate first (performClose:).
+func TestPerformClose(handle uintptr) {
+	send(id(handle), "performClose:", 0)
 }
 
 // TestWindowOrder returns the app's windows on screen, panels too, front
@@ -127,6 +162,12 @@ func TestWindowOrder() []uintptr {
 // a full-screen window's own when it is in front.
 func TestOnActiveSpace(handle uintptr) bool {
 	return sendBool(id(handle), "isOnActiveSpace")
+}
+
+// TestAccessoryApp reports whether the app's activation policy is the
+// accessory one, without a Dock icon.
+func TestAccessoryApp() bool {
+	return send(theBackend.app, "activationPolicy") == nsApplicationActivationPolicyAccessory
 }
 
 // TestWindowLevel returns a window's level.
@@ -173,6 +214,18 @@ func TestHitView(handle uintptr, x, y float64) (cls string) {
 	return cls
 }
 
+// TestAcceptsFirstMouse asks the hit-tested content view whether an
+// activation press reaches it, at a point in the content's top-left origin.
+func TestAcceptsFirstMouse(handle uintptr, x, y float64) (accepts bool) {
+	withPool(func() {
+		content := send(id(handle), "contentView")
+		bounds := msgRect(content, sel("bounds"))
+		hit := msgHitTest(content, sel("hitTest:"), NSPoint{X: x, Y: bounds.Size.Height - y})
+		accepts = hit != 0 && objc.Send[bool](hit, sel("acceptsFirstMouse:"), id(0))
+	})
+	return accepts
+}
+
 // TestAppPress is half of TestAppClick: the left mouse down, or the up,
 // which a user's click handles apart, a frame or more later.
 func TestAppPress(handle uintptr, x, y float64, down bool) {
@@ -189,6 +242,20 @@ func TestAppPress(handle uintptr, x, y float64, down bool) {
 // bar's items too. It reports false where the process may not post events
 // (Accessibility).
 func TestPostMouse(x, y float64, down bool) bool {
+	typ := uint32(2) // kCGEventLeftMouseUp
+	if down {
+		typ = 1 // kCGEventLeftMouseDown
+	}
+	return postMouse(x, y, typ)
+}
+
+// TestPostMouseMove moves the pointer to (x, y) on screen, as
+// TestPostMouse presses.
+func TestPostMouseMove(x, y float64) bool {
+	return postMouse(x, y, 5) // kCGEventMouseMoved
+}
+
+func postMouse(x, y float64, typ uint32) bool {
 	testPostOnce.Do(func() {
 		purego.RegisterLibFunc(&cgPreflightPostEventAccess, libCG, "CGPreflightPostEventAccess")
 		purego.RegisterLibFunc(&cgEventCreateMouseEvent, libCG, "CGEventCreateMouseEvent")
@@ -196,10 +263,6 @@ func TestPostMouse(x, y float64, down bool) bool {
 	})
 	if !cgPreflightPostEventAccess() {
 		return false
-	}
-	typ := uint32(2) // kCGEventLeftMouseUp
-	if down {
-		typ = 1 // kCGEventLeftMouseDown
 	}
 	ev := cgEventCreateMouseEvent(0, typ, NSPoint{x, y}, 0) // kCGMouseButtonLeft
 	if ev == 0 {
@@ -596,16 +659,25 @@ func TestSwipe(handle uintptr, back bool) (ok bool) {
 	return ok
 }
 
-// TestTrafficLights returns where the top-left corner of a window's close
+// TestWindowButtonPosition returns where the top-left corner of a standard window
 // button is, in points from the top-left corner of the window.
-func TestTrafficLights(handle uintptr) (x, y float64) {
+func TestWindowButtonPosition(handle, button uintptr) (x, y float64) {
 	win := id(handle)
-	btn := send(win, "standardWindowButton:", 0)
+	btn := send(win, "standardWindowButton:", button)
 	f := msgRect(btn, sel("frame"))
 	parent := send(btn, "superview")
 	a := msgPointFromView(parent, sel("convertPoint:toView:"), f.Origin, 0)
 	b := msgPointFromView(parent, sel("convertPoint:toView:"), NSPoint{f.Origin.X + f.Size.Width, f.Origin.Y + f.Size.Height}, 0)
 	return math.Min(a.X, b.X), msgRect(win, sel("frame")).Size.Height - math.Max(a.Y, b.Y)
+}
+
+// TestRelayoutTitlebar makes AppKit lay a window's title bar out again, as
+// starting or stopping a screen capture of it does.
+func TestRelayoutTitlebar(handle uintptr) {
+	win := id(handle)
+	send(win, "setTitleVisibility:", 0)
+	send(win, "setTitleVisibility:", 1)
+	send(win, "layoutIfNeeded")
 }
 
 // TestSetWindowAppearance gives a window its own dark or light appearance,
@@ -676,6 +748,17 @@ func TestWebViewAttached(handle uintptr) bool {
 	return w != nil && send(w.web, "window") == w.win
 }
 
+// TestWebViewInWindow reports whether the web view of index webView of a
+// window of native UI is in the window, as WebKit sees it.
+func TestWebViewInWindow(handle uintptr, webView int) bool {
+	w := theBackend.byNSWindow[id(handle)]
+	if w == nil || webView >= len(w.webViews) {
+		return false
+	}
+	v := w.webViews[webView]
+	return send(v.web, "window") == w.win
+}
+
 // TestTabFocusesLinks reports whether Tab reaches links and form controls
 // that are not text fields in a window's page.
 func TestTabFocusesLinks(handle uintptr) bool {
@@ -712,12 +795,39 @@ func TestBackgroundThrottlingOff(handle uintptr, webView bool) (off bool, settin
 				off = off && v == p.off
 			}
 		}
-		if respondsTo(w.web, "_windowOcclusionDetectionEnabled") {
+		if respondsTo(w.web, spiWindowOcclusionDetectionEnabled) {
 			settings++
-			off = off && !sendBool(w.web, "_windowOcclusionDetectionEnabled")
+			off = off && !sendBool(w.web, spiWindowOcclusionDetectionEnabled)
 		}
 	})
 	return off, settings
+}
+
+// TestHighRefreshRate reports whether the page of a window, or of its
+// web view at index webView (or the window's own page when webView < 0),
+// has WebKit's PreferPageRenderingUpdatesNear60FPSEnabled feature turned
+// off, and whether WebKit exposes that feature.
+func TestHighRefreshRate(handle uintptr, webView int) (enabled, supported bool) {
+	w := theBackend.byNSWindow[id(handle)]
+	if w != nil && webView >= 0 {
+		if webView >= len(w.webViews) {
+			return false, false
+		}
+		w = w.webViews[webView]
+	}
+	if w == nil || w.web == 0 {
+		return false, false
+	}
+	withPool(func() {
+		prefs := send(send(w.web, "configuration"), "preferences")
+		f, getSel, _ := findWebKitFeature(prefs, spiPreferPageRenderingUpdatesNear60FPSEnabled)
+		if f == 0 {
+			return
+		}
+		supported = true
+		enabled = !sendBool(prefs, getSel, uintptr(f))
+	})
+	return enabled, supported
 }
 
 // TestMockCaptureDevices gives a window's page WebKit's mock camera and
@@ -732,18 +842,18 @@ func TestMockCaptureDevices(handle uintptr) bool {
 		return false
 	}
 	prefs := send(send(w.web, "configuration"), "preferences")
-	if !respondsTo(prefs, "_setMockCaptureDevicesEnabled:") {
+	if !respondsTo(prefs, spiSetMockCaptureDevicesEnabled) {
 		return false
 	}
-	send(prefs, "_setMockCaptureDevicesEnabled:", boolArg(true))
-	if respondsTo(prefs, "_setMediaDevicesEnabled:") {
-		send(prefs, "_setMediaDevicesEnabled:", boolArg(true))
+	send(prefs, spiSetMockCaptureDevicesEnabled, boolArg(true))
+	if respondsTo(prefs, spiSetMediaDevicesEnabled) {
+		send(prefs, spiSetMediaDevicesEnabled, boolArg(true))
 	}
-	if respondsTo(prefs, "_setMockCaptureDevicesPromptEnabled:") {
-		send(prefs, "_setMockCaptureDevicesPromptEnabled:", boolArg(false))
+	if respondsTo(prefs, spiSetMockCaptureDevicesPromptEnabled) {
+		send(prefs, spiSetMockCaptureDevicesPromptEnabled, boolArg(false))
 	}
-	if respondsTo(prefs, "_setGetUserMediaRequiresFocus:") {
-		send(prefs, "_setGetUserMediaRequiresFocus:", boolArg(false))
+	if respondsTo(prefs, spiSetGetUserMediaRequiresFocus) {
+		send(prefs, spiSetGetUserMediaRequiresFocus, boolArg(false))
 	}
 	return true
 }
@@ -757,10 +867,10 @@ func TestAllowsPictureInPicture(handle uintptr) (allowed, supported bool) {
 		return false, false
 	}
 	prefs := send(send(w.web, "configuration"), "preferences")
-	if !respondsTo(prefs, "_allowsPictureInPictureMediaPlayback") {
+	if !respondsTo(prefs, spiAllowsPictureInPictureMediaPlayback) {
 		return false, false
 	}
-	return sendBool(prefs, "_allowsPictureInPictureMediaPlayback"), true
+	return sendBool(prefs, spiAllowsPictureInPictureMediaPlayback), true
 }
 
 // TestPageGestures reports whether a swipe navigates and a pinch magnifies
@@ -803,6 +913,11 @@ func TestCollectionBehavior(handle uintptr) uint {
 	return uint(sendInt(id(handle), "collectionBehavior"))
 }
 
+// TestBecomesKeyOnlyIfNeeded reports an NSPanel's becomesKeyOnlyIfNeeded.
+func TestBecomesKeyOnlyIfNeeded(handle uintptr) bool {
+	return sendBool(id(handle), "becomesKeyOnlyIfNeeded")
+}
+
 // TestMaterial returns the class of a window's material (Vibrancy), its
 // style when glass, the corners its content view is cut to, and whether
 // the window draws as active.
@@ -820,10 +935,24 @@ func TestMaterial(handle uintptr) (class string, style int, radius float64, acti
 	if layer := send(w.view, "layer"); layer != 0 {
 		radius = msgFloat(layer, sel("cornerRadius"))
 	}
-	if respondsTo(w.win, "_hasActiveAppearance") {
-		active = sendBool(w.win, "_hasActiveAppearance")
+	if respondsTo(w.win, spiHasActiveAppearance) {
+		active = sendBool(w.win, spiHasActiveAppearance)
 	}
 	return class, style, radius, active
+}
+
+// TestWindowClasses returns the class of a window and of its theme frame,
+// MyGo's corner classes (corners.go) only for a titled window given a
+// CornerRadius, and whether AppKit asks that theme frame for its corners
+// (it does not on macOS 26.7, whose frame keeps its class).
+func TestWindowClasses(handle uintptr) (window, frame string, asked bool) {
+	win := id(handle)
+	window = goString(send(win, "className"))
+	if v := send(send(win, "contentView"), "superview"); v != 0 {
+		frame = goString(send(v, "className"))
+		asked = respondsTo(v, selCornerRadii) && respondsTo(v, selCornerRadius)
+	}
+	return window, frame, asked
 }
 
 // TestMaterialState returns the NSVisualEffectState of a window's
@@ -1195,6 +1324,17 @@ func TestKeyCmd(handle uintptr, code uint16, chars string) bool {
 	return true
 }
 
+// TestKeyFlags presses a key with the modifier flags held (NSEventModifierFlags)
+// in a window showing native UI, through its input method, as TestKey does.
+func TestKeyFlags(handle uintptr, code uint16, chars string, flags uint) bool {
+	w := theBackend.byNSWindow[id(handle)]
+	if w == nil || w.surface == nil {
+		return false
+	}
+	sendKeyFlags(w, code, chars, flags)
+	return true
+}
+
 // sendKeyToWindow sends a key down and up to a window, as the keyboard does.
 func sendKeyToWindow(w *window, code uint16, chars string, shift bool) {
 	var flags uint
@@ -1258,16 +1398,28 @@ func TestComposeOver(handle uintptr, text string, caret int, commit bool, from, 
 // Japanese one commits the candidate and asks for nothing. It reports
 // false for a window showing a web page.
 func TestKeyComposing(handle uintptr, code uint16, chars, commit, command string) bool {
+	return TestKeyComposingOver(handle, code, chars, commit, command, -1, 0)
+}
+
+// TestKeyComposingOver is TestKeyComposing with commit replacing the
+// length UTF-16 units of the input method's document at from, unless from
+// is negative, as the Korean input method takes a jamo back with
+// Backspace: it inserts 하 over the 한 before the caret.
+func TestKeyComposingOver(handle uintptr, code uint16, chars, commit, command string, from, length int) bool {
 	w := theBackend.byNSWindow[id(handle)]
 	if w == nil || w.surface == nil {
 		return false
 	}
 	loadTestInput()
+	replace := nsRange{Location: nsNotFound}
+	if from >= 0 {
+		replace = nsRange{Location: uint(from), Length: uint(length)}
+	}
 	interpret := interpretKeys
 	defer func() { interpretKeys = interpret }()
 	interpretKeys = func(view, ev id) {
 		if commit != "" {
-			msgInsertText(view, sel("insertText:replacementRange:"), nsString(commit), nsRange{Location: nsNotFound})
+			msgInsertText(view, sel("insertText:replacementRange:"), nsString(commit), replace)
 		}
 		if command != "" {
 			send(view, "doCommandBySelector:", uintptr(sel(command)))
@@ -1298,12 +1450,43 @@ func TestInputClient(handle uintptr) (selected [2]int, document string) {
 }
 
 var (
-	testDragOnce sync.Once
-	testDragInfo id
-	testDragAt   NSPoint
-	testDragPB   id
-	testDragMask uint = 1
+	testDragOnce   sync.Once
+	testDragInfo   id
+	testDragAt     NSPoint
+	testDragPB     id
+	testDragMask   uint = 1
+	testDragSource id
 )
+
+func initTestDragInfo() {
+	testDragOnce.Do(func() {
+		classDef("MyGoTestDraggingInfo", "NSObject", nil, []objc.MethodDef{
+			method("draggingLocation", func(self id, _ objc.SEL) NSPoint { return testDragAt }),
+			method("draggingPasteboard", func(self id, _ objc.SEL) id { return testDragPB }),
+			method("draggingSourceOperationMask", func(self id, _ objc.SEL) uint { return testDragMask }),
+			// A drag to a page goes on to WebKit, which asks the rest of
+			// NSDraggingInfo (applicationFlagsForDrag): a drag of neither
+			// its pages nor its web views is another application's.
+			method("draggingSource", func(self id, _ objc.SEL) id { return testDragSource }),
+			method("draggingSequenceNumber", func(self id, _ objc.SEL) int { return 0 }),
+			method("draggingFormation", func(self id, _ objc.SEL) int { return 0 }),
+			method("setDraggingFormation:", func(self id, _ objc.SEL, n int) {}),
+			method("animatesToDestination", func(self id, _ objc.SEL) bool { return false }),
+			method("setAnimatesToDestination:", func(self id, _ objc.SEL, b bool) {}),
+			method("numberOfValidItemsForDrop", func(self id, _ objc.SEL) int { return 1 }),
+			method("setNumberOfValidItemsForDrop:", func(self id, _ objc.SEL, n int) {}),
+			method("springLoadingHighlight", func(self id, _ objc.SEL) int { return 0 }),
+			method("draggingImageComponents", func(self id, _ objc.SEL) id { return 0 }),
+			// WebKit asks this from draggingEntered:
+			// (_promisedFileMIMETypes:, on newer systems), and a
+			// dragging info without it aborts the test process.
+			method("enumerateDraggingItemsWithOptions:forView:classes:searchOptions:usingBlock:",
+				func(self id, _ objc.SEL, options uint, view, classes, search id, block uintptr) {}),
+		})
+		testDragInfo = send(send(class("MyGoTestDraggingInfo"), "alloc"), "init")
+		testDragPB = retain(send(class("NSPasteboard"), "pasteboardWithUniqueName"))
+	})
+}
 
 // TestDropFiles drags files over (x, y), in points from the top-left
 // corner of a window's content, and drops them there, as Finder would:
@@ -1313,22 +1496,22 @@ var (
 // the surface took the files over that point and whether it took the
 // drop.
 func TestDropFiles(handle uintptr, x, y float64, paths []string) (over, dropped bool) {
+	return TestDropFilesFrom(handle, x, y, x, y, paths)
+}
+
+// TestDropFilesFrom is TestDropFiles for a drag that came in over (overX,
+// overY) and was let go at (x, y), as a drag over a page and dropped
+// beside it, on the content.
+func TestDropFilesFrom(handle uintptr, overX, overY, x, y float64, paths []string) (over, dropped bool) {
 	w := theBackend.byNSWindow[id(handle)]
 	if w == nil || w.surface == nil {
 		return false, false
 	}
-	testDragOnce.Do(func() {
-		classDef("MyGoTestDraggingInfo", "NSObject", nil, []objc.MethodDef{
-			method("draggingLocation", func(self id, _ objc.SEL) NSPoint { return testDragAt }),
-			method("draggingPasteboard", func(self id, _ objc.SEL) id { return testDragPB }),
-			method("draggingSourceOperationMask", func(self id, _ objc.SEL) uint { return testDragMask }),
-		})
-		testDragInfo = send(send(class("MyGoTestDraggingInfo"), "alloc"), "init")
-		testDragPB = retain(send(class("NSPasteboard"), "pasteboardWithUniqueName"))
-	})
+	initTestDragInfo()
 	withPool(func() {
 		content := msgRect(send(w.win, "contentView"), sel("frame"))
 		testDragMask = 1
+		testDragSource = 0
 		testDragAt = NSPoint{x, content.Size.Height - y}
 		send(testDragPB, "clearContents")
 		var urls []id
@@ -1341,7 +1524,9 @@ func TestDropFiles(handle uintptr, x, y float64, paths []string) (over, dropped 
 		}
 		send(testDragPB, "writeObjects:", uintptr(nsArray(urls...)))
 		v := w.surface.view
+		testDragAt = NSPoint{overX, content.Size.Height - overY}
 		over = send(v, "draggingEntered:", uintptr(testDragInfo)) != 0
+		testDragAt = NSPoint{x, content.Size.Height - y}
 		over = send(v, "draggingUpdated:", uintptr(testDragInfo)) != 0 && over
 		if !over {
 			send(v, "draggingExited:", uintptr(testDragInfo))
@@ -1362,10 +1547,12 @@ func TestDropData(handle uintptr, x, y float64, data transfer.Data, operations t
 	TestDropFiles(handle, -1, -1, nil)
 	withPool(func() {
 		testDragMask = macOperations(operations)
+		testDragSource = testDragInfo
 		content := msgRect(send(w.win, "contentView"), sel("frame"))
 		testDragAt = NSPoint{x, content.Size.Height - y}
 		src := &macDataSource{r: platform.DragRequest{Data: data.Snapshot()}}
 		defer func() {
+			testDragSource = 0
 			send(testDragPB, "clearContents")
 			for _, p := range src.providers {
 				delete(macDragProviders, p)
@@ -1839,4 +2026,137 @@ func TestDrawablesTrimmed(handle uintptr) (trimmed, ok bool) {
 	}
 	size := msgSize(l, sel("drawableSize"))
 	return size.Width <= 1 && size.Height <= 1, true
+}
+
+// TestStatusItemPosition reports the place in the menu bar that macOS keeps
+// in the app's defaults for the tray icon named name, where the user last
+// dragged it with ⌘.
+func TestStatusItemPosition(name string) (pos int, ok bool) {
+	withPool(func() {
+		v := send(send(class("NSUserDefaults"), "standardUserDefaults"), "objectForKey:", uintptr(nsString("NSStatusItem Preferred Position "+name)))
+		if v != 0 {
+			pos, ok = sendInt(v, "integerValue"), true
+		}
+	})
+	return pos, ok
+}
+
+// TestSetStatusItemPosition sets the place TestStatusItemPosition reports,
+// as a drag with ⌘ does, or removes it when pos is negative.
+func TestSetStatusItemPosition(name string, pos int) {
+	withPool(func() {
+		defaults := send(class("NSUserDefaults"), "standardUserDefaults")
+		key := nsString("NSStatusItem Preferred Position " + name)
+		if pos < 0 {
+			send(defaults, "removeObjectForKey:", uintptr(key))
+			return
+		}
+		send(defaults, "setObject:forKey:", uintptr(nsNumberInt(pos)), uintptr(key))
+	})
+}
+
+// TestStatusItemBehavior reports the NSStatusItemBehavior bitmask of the
+// live tray icon with autosave name name, if one exists.
+func TestStatusItemBehavior(name string) (behavior uintptr, ok bool) {
+	for item, t := range theBackend.trayItems {
+		if t.autosave == name {
+			return uintptr(send(item, "behavior")), true
+		}
+	}
+	return 0, false
+}
+
+// TestClearStatusItemVisible removes any persisted visibility default for
+// the tray icon named name.
+func TestClearStatusItemVisible(name string) {
+	withPool(func() {
+		defaults := send(class("NSUserDefaults"), "standardUserDefaults")
+		send(defaults, "removeObjectForKey:", uintptr(nsString("NSStatusItem Visible "+name)))
+		send(defaults, "removeObjectForKey:", uintptr(nsString("NSStatusItem VisibleCC "+name)))
+	})
+}
+
+// TestDeferredInputContext intercepts a window's web view's inputContext
+// during mouse events so GUI tests can complete
+// -[NSTextInputContext handleEvent:completionHandler:] out of order.
+type TestDeferredInputContext struct {
+	w        *window
+	obj      id
+	hidden   bool
+	handlers []uintptr
+}
+
+var (
+	testDeferredCtxOnce sync.Once
+	testDeferredCtxs    = map[id]*TestDeferredInputContext{}
+)
+
+// TestDeferWebViewInputContext installs a deferred fake inputContext on the
+// web view of the window handle. Only left-mouse down/up/drag events are
+// deferred; other mouse events complete immediately as unhandled so stray
+// pointer movement on a runner cannot perturb the queue.
+func TestDeferWebViewInputContext(handle uintptr) *TestDeferredInputContext {
+	w := theBackend.byNSWindow[id(handle)]
+	if w == nil {
+		return nil
+	}
+	testDeferredCtxOnce.Do(func() {
+		classDef("MyGoTestE2EDeferredInputContext", "NSObject", nil, []objc.MethodDef{
+			method("handleEvent:completionHandler:", func(self id, _ objc.SEL, ev id, handler uintptr) {
+				d := testDeferredCtxs[self]
+				if d == nil {
+					callBlock(handler, 0)
+					return
+				}
+				switch sendInt(ev, "type") {
+				case 1, 2, 6: // NSEventTypeLeftMouseDown, LeftMouseUp, LeftMouseDragged
+					d.handlers = append(d.handlers, blockCopy(handler))
+				default:
+					callBlock(handler, 0)
+				}
+			}),
+		})
+	})
+	d := &TestDeferredInputContext{
+		w:   w,
+		obj: alloc("MyGoTestE2EDeferredInputContext"),
+	}
+	testDeferredCtxs[d.obj] = d
+	w.mouseOrder.testInputContext = func() id {
+		if d.hidden {
+			return 0
+		}
+		return d.obj
+	}
+	return d
+}
+
+// Pending reports how many left-mouse events have reached the deferred input context.
+func (d *TestDeferredInputContext) Pending() int { return len(d.handlers) }
+
+// Complete invokes the index-th deferred completion handler with handled.
+func (d *TestDeferredInputContext) Complete(index int, handled bool) {
+	callBlock(d.handlers[index], boolArg(handled))
+}
+
+// SetHidden makes the view's test inputContext return nil when hidden is true.
+func (d *TestDeferredInputContext) SetHidden(hidden bool) { d.hidden = hidden }
+
+// Restore removes the test inputContext and releases its resources.
+func (d *TestDeferredInputContext) Restore() {
+	if d == nil {
+		return
+	}
+	if d.w != nil {
+		d.w.mouseOrder.testInputContext = nil
+	}
+	for _, h := range d.handlers {
+		blockRelease(h)
+	}
+	d.handlers = nil
+	if d.obj != 0 {
+		delete(testDeferredCtxs, d.obj)
+		release(d.obj)
+		d.obj = 0
+	}
 }
