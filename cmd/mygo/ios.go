@@ -13,6 +13,7 @@ import (
 	"image/draw"
 	"image/png"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +37,7 @@ import (
 // iosToolchain is Xcode's SDK of devices (iphoneos) or of the simulator.
 type iosToolchain struct {
 	simulator      bool
+	goarch         string // arm64, or amd64 for the simulator of an Intel Mac
 	sdkName, sdk   string
 	clang, target  string
 	minimumVersion string
@@ -45,9 +47,10 @@ func newIOSToolchain(c *Config, simulator bool) (*iosToolchain, error) {
 	if runtime.GOOS != "darwin" {
 		return nil, errors.New("iOS apps build on a Mac with Xcode")
 	}
-	t := &iosToolchain{simulator: simulator, sdkName: "iphoneos", minimumVersion: c.IOS.MinimumSystemVersion}
+	t := &iosToolchain{simulator: simulator, goarch: "arm64", sdkName: "iphoneos", minimumVersion: c.IOS.MinimumSystemVersion}
 	if simulator {
 		t.sdkName = "iphonesimulator"
+		t.goarch = simulatorArch()
 	}
 	var err error
 	if t.sdk, err = xcrun("--sdk", t.sdkName, "--show-sdk-path"); err != nil {
@@ -56,16 +59,38 @@ func newIOSToolchain(c *Config, simulator bool) (*iosToolchain, error) {
 	if t.clang, err = xcrun("--sdk", t.sdkName, "--find", "clang"); err != nil {
 		return nil, err
 	}
-	t.target = "arm64-apple-ios" + t.minimumVersion
-	if simulator {
-		t.target += "-simulator"
-	}
+	t.target = t.clangTarget()
 	return t, nil
+}
+
+// clangTarget is the target triple of the toolchain's compilers.
+func (t *iosToolchain) clangTarget() string {
+	target := t.arch() + "-apple-ios" + t.minimumVersion
+	if t.simulator {
+		target += "-simulator"
+	}
+	return target
+}
+
+// arch is the toolchain's architecture as Apple's tools name it.
+func (t *iosToolchain) arch() string {
+	if t.goarch == "amd64" {
+		return "x86_64"
+	}
+	return t.goarch
 }
 
 func xcrun(args ...string) (string, error) {
 	out, err := exec.Command("xcrun", args...).Output()
 	return strings.TrimSpace(string(out)), err
+}
+
+// iosBundlePath is where dc's bundle goes in dir, named from the
+// executable name as updates.go names its bundle: a config name
+// holding separators stays one file name component, never a path
+// out of dir, which buildApp removes and recreates.
+func iosBundlePath(dir string, dc *Config) string {
+	return filepath.Join(dir, dc.executableName()+".app")
 }
 
 // iosApp builds the app bundle for t into dir, with the extensions exts,
@@ -96,7 +121,7 @@ func (t *iosToolchain) buildApp(ctx context.Context, c, dc *Config, tk *task, op
 	if overlay != "" {
 		flags = append(flags, "-overlay", overlay)
 	}
-	env := []string{"GOOS=ios", "GOARCH=arm64", "CGO_ENABLED=1", "CC=" + t.clang + " -target " + t.target + " -isysroot " + t.sdk}
+	env := []string{"GOOS=ios", "GOARCH=" + t.goarch, "CGO_ENABLED=1", "CC=" + t.clang + " -target " + t.target + " -isysroot " + t.sdk}
 	tk.set("compiling Go")
 	if err := goBuild(ctx, c, tk, lib, env, flags...); err != nil {
 		return "", err
@@ -116,7 +141,7 @@ func (t *iosToolchain) buildApp(ctx context.Context, c, dc *Config, tk *task, op
 		return "", err
 	}
 	swift, _ := filepath.Glob(filepath.Join(host, "Sources", "MyGoHost", "*.swift"))
-	bundle := filepath.Join(dir, dc.Name+".app")
+	bundle := iosBundlePath(dir, dc)
 	os.RemoveAll(bundle)
 	if err := os.MkdirAll(bundle, 0o755); err != nil {
 		return "", err
@@ -165,7 +190,7 @@ func (t *iosToolchain) buildApp(ctx context.Context, c, dc *Config, tk *task, op
 	}
 
 	tk.set("bundling")
-	res, err := dc.appResources("ios", "arm64")
+	res, err := dc.appResources("ios", t.goarch)
 	if err != nil {
 		return "", err
 	}
@@ -191,9 +216,7 @@ func (t *iosToolchain) buildApp(ctx context.Context, c, dc *Config, tk *task, op
 		if err != nil {
 			return "", err
 		}
-		for k, v := range assets {
-			info[k] = v
-		}
+		maps.Copy(info, assets)
 	}
 	if l := dc.IOS.LaunchScreen; l != nil {
 		info["UILaunchScreen"] = launchScreenInfo(l)
@@ -204,16 +227,13 @@ func (t *iosToolchain) buildApp(ctx context.Context, c, dc *Config, tk *task, op
 		info["NSAppTransportSecurity"] = map[string]any{"NSAllowsLocalNetworking": true}
 		info["NSLocalNetworkUsageDescription"] = "Reaches the development server on this network."
 	}
-	for k, v := range plugins.infoPlist(dc.Identifier) {
-		info[k] = v
-	}
+	maps.Copy(info, plugins.infoPlist(dc.Identifier))
 	addBackgroundModes(info, dc.IOS.BackgroundModes)
 	if dc.IOS.MultipleWindows {
 		info["NSUserActivityTypes"] = []any{"dev.mygo.window"} // Scenes, in the host
 	}
-	for k, v := range dc.IOS.InfoPlist {
-		info[k] = v // the app's own keys win
-	}
+	// the app's own keys win
+	maps.Copy(info, dc.IOS.InfoPlist)
 	if err := os.WriteFile(filepath.Join(bundle, "Info.plist"), plistBytes(info), 0o644); err != nil {
 		return "", err
 	}
@@ -255,7 +275,6 @@ func (t *iosToolchain) infoPlist(c *Config, exe string) (map[string]any, error) 
 		"MinimumOSVersion":                         t.minimumVersion,
 		"LSRequiresIPhoneOS":                       true,
 		"UIDeviceFamily":                           []any{1.0, 2.0},
-		"UIRequiredDeviceCapabilities":             []any{"arm64"},
 		"UILaunchScreen":                           map[string]any{},
 		"CADisableMinimumFrameDurationOnPhone":     true, // 120 Hz on ProMotion iPhones
 		"UIApplicationSupportsIndirectInputEvents": true,
@@ -273,6 +292,9 @@ func (t *iosToolchain) infoPlist(c *Config, exe string) (map[string]any, error) 
 		"DTXcodeBuild":                  xcodeBuild,
 		"DTCompiler":                    "com.apple.compilers.llvm.clang.1_0",
 	}
+	if t.goarch == "arm64" {
+		m["UIRequiredDeviceCapabilities"] = []any{"arm64"}
+	}
 	if len(c.URLSchemes) > 0 {
 		var schemes []any
 		for _, s := range c.URLSchemes {
@@ -280,19 +302,96 @@ func (t *iosToolchain) infoPlist(c *Config, exe string) (map[string]any, error) 
 		}
 		m["CFBundleURLTypes"] = []any{map[string]any{"CFBundleURLName": c.Identifier, "CFBundleURLSchemes": schemes}}
 	}
+	if docs, exported, imported := iosDocumentTypes(c, systemTypeForExtension); len(docs) > 0 {
+		m["CFBundleDocumentTypes"] = docs
+		// The Files app hands the app the document where it is, rather than
+		// a copy in its Inbox: the host gets access to it as it opens it.
+		m["LSSupportsOpeningDocumentsInPlace"] = true
+		if len(exported) > 0 {
+			m["UTExportedTypeDeclarations"] = exported
+		}
+		if len(imported) > 0 {
+			m["UTImportedTypeDeclarations"] = imported
+		}
+	}
 	if c.Copyright != "" {
 		m["NSHumanReadableCopyright"] = c.Copyright
 	}
 	return m, nil
 }
 
-func stringsContain(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
+// iosDocumentTypes are the document types of the app's file associations
+// for its Info.plist, with the declarations of the types the system doesn't
+// know. iOS matches documents by type, not extension
+// (CFBundleTypeExtensions is for macOS): an association names the system's
+// type of its extensions where there is one, as net.daringfireball.markdown
+// for md, else a type of the app's (<identifier>.<extension>), exported
+// when the app defines the MIME type and imported otherwise.
+func iosDocumentTypes(c *Config, systemType func(ext string) string) (docs, exported, imported []any) {
+	for _, fa := range c.FileAssociations {
+		if len(fa.Ext) == 0 {
+			continue
 		}
+		role := fa.Role
+		if role == "" {
+			role = "Editor"
+		}
+		name := fa.Name
+		if name == "" {
+			name = strings.ToUpper(fa.Ext[0]) + " file"
+		}
+		var types []any
+		for _, ext := range fa.Ext {
+			if t := systemType(ext); t != "" && !slices.Contains(types, any(t)) {
+				types = append(types, t)
+			}
+		}
+		if len(types) == 0 {
+			id := c.Identifier + "." + utiPart(strings.ToLower(fa.Ext[0]))
+			mime, own := c.mimeType(fa)
+			exts := make([]any, len(fa.Ext))
+			for i, ext := range fa.Ext {
+				exts[i] = ext
+			}
+			decl := map[string]any{
+				"UTTypeIdentifier":  id,
+				"UTTypeDescription": name,
+				"UTTypeConformsTo":  []any{"public.data", "public.content"},
+				"UTTypeTagSpecification": map[string]any{
+					"public.filename-extension": exts,
+					"public.mime-type":          []any{mime},
+				},
+			}
+			if own {
+				exported = append(exported, decl)
+			} else {
+				imported = append(imported, decl)
+			}
+			types = []any{id}
+		}
+		docs = append(docs, map[string]any{
+			"CFBundleTypeName":   name,
+			"CFBundleTypeRole":   role,
+			"LSHandlerRank":      "Default",
+			"LSItemContentTypes": types,
+		})
 	}
-	return false
+	return docs, exported, imported
+}
+
+// utiPart makes s a part of a uniform type identifier, which has only
+// ASCII letters, digits, hyphens and dots.
+func utiPart(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 128 && (r == '-' || r == '.' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return r
+		}
+		return '-'
+	}, s)
+}
+
+func stringsContain(list []string, s string) bool {
+	return slices.Contains(list, s)
 }
 
 // buildNumber is CFBundleVersion: the build number set, else the version.
@@ -310,7 +409,7 @@ func xcodeVersion() (string, string) {
 		return "", ""
 	}
 	var ver, build string
-	for _, l := range strings.Split(string(out), "\n") {
+	for l := range strings.SplitSeq(string(out), "\n") {
 		if v, ok := strings.CutPrefix(l, "Xcode "); ok {
 			ver = v
 		}
@@ -368,26 +467,71 @@ func (t *iosToolchain) compileAssets(c *Config, work, bundle string) (map[string
 	return keys, nil
 }
 
+const assetInfo = `{"author":"mygo","version":1}`
+
 // assetContents is the Contents.json of what holds no assets of its own.
-const assetContents = `{"info":{"author":"mygo","version":1}}`
+const assetContents = `{"info":` + assetInfo + `}`
 
 // writeIconSet writes the app's icon into the asset catalog.
 func writeIconSet(c *Config, catalog string) error {
-	src, err := os.ReadFile(c.path(c.Icon))
-	if err != nil {
-		return err
+	type appearance struct {
+		Appearance string `json:"appearance"`
+		Value      string `json:"value"`
 	}
-	img, err := png.Decode(bytes.NewReader(src))
-	if err != nil {
-		return fmt.Errorf("%s: %v", c.Icon, err)
+	type iconImage struct {
+		Filename    string       `json:"filename"`
+		Idiom       string       `json:"idiom"`
+		Platform    string       `json:"platform"`
+		Size        string       `json:"size"`
+		Appearances []appearance `json:"appearances,omitempty"`
+	}
+	set := struct {
+		Images []iconImage     `json:"images"`
+		Info   json.RawMessage `json:"info"`
+	}{Info: json.RawMessage(assetInfo)}
+	dir := filepath.Join(catalog, "AppIcon.appiconset")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
 	var b bytes.Buffer
-	// The App Store takes no transparency in an iOS icon.
-	if err := png.Encode(&b, opaqueImage(resize(img, 1024))); err != nil {
+	for _, icon := range []struct{ path, field, filename, style string }{
+		{c.Icon, "icon", "icon.png", ""},
+		{c.IOS.DarkIcon, "ios.darkIcon", "icon-dark.png", "dark"},
+		{c.IOS.TintedIcon, "ios.tintedIcon", "icon-tinted.png", "tinted"},
+	} {
+		if icon.path == "" {
+			continue
+		}
+		src, err := os.ReadFile(c.path(icon.path))
+		if err != nil {
+			return fmt.Errorf("%s: %w", icon.field, err)
+		}
+		img, err := png.Decode(bytes.NewReader(src))
+		if err != nil {
+			return fmt.Errorf("%s %s must be a PNG: %w", icon.field, icon.path, err)
+		}
+		img = resize(img, 1024)
+		entry := iconImage{Filename: icon.filename, Idiom: "universal", Platform: "ios", Size: "1024x1024"}
+		if icon.style == "" {
+			// The App Store requires the default icon to be opaque.
+			img = opaqueImage(img)
+		} else {
+			entry.Appearances = []appearance{{Appearance: "luminosity", Value: icon.style}}
+		}
+		b.Reset()
+		if err := png.Encode(&b, img); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, entry.Filename), b.Bytes(), 0o644); err != nil {
+			return err
+		}
+		set.Images = append(set.Images, entry)
+	}
+	contents, err := json.Marshal(set)
+	if err != nil {
 		return err
 	}
-	contents := `{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"mygo","version":1}}`
-	return writeAssetSet(filepath.Join(catalog, "AppIcon.appiconset"), contents, "icon.png", b.Bytes())
+	return os.WriteFile(filepath.Join(dir, "Contents.json"), contents, 0o644)
 }
 
 // The names in the asset catalog of what the launch screen shows.
@@ -529,7 +673,7 @@ func privacyManifest(c *Config, bin string) ([]byte, error) {
 		return nil, err
 	}
 	imported := map[string]bool{}
-	for _, l := range strings.Split(string(out), "\n") {
+	for l := range strings.SplitSeq(string(out), "\n") {
 		s := strings.TrimPrefix(strings.TrimSpace(l), "_")
 		if i := strings.IndexByte(s, '$'); i > 0 && !strings.HasPrefix(s, "OBJC_") {
 			s = s[:i] // stat$INODE64
@@ -584,6 +728,7 @@ func checkPrivateAPIs(bin string) error {
 // buildIOS builds the app for iOS: a signed .ipa for devices (and the App
 // Store), or with simulator an .app for the simulator.
 func buildIOS(c *Config, opts buildOptions, simulator bool) ([]string, error) {
+	c = c.forIOS()
 	t, err := newIOSToolchain(c, simulator)
 	if err != nil {
 		return nil, err
@@ -595,18 +740,8 @@ func buildIOS(c *Config, opts buildOptions, simulator bool) ([]string, error) {
 	var prof *profile
 	if !simulator {
 		// Before building: no point building for a profile that isn't there.
-		if prof, err = pickProfile(c, c.IOS.Distribution, ""); err != nil {
+		if prof, err = signingProfile(c, exts); err != nil {
 			return nil, err
-		}
-		if _, err := prof.signingEntitlements(c); err != nil {
-			return nil, err
-		}
-		logf("Signing with %q (%s, team %s) as %s", prof.name, prof.kind, prof.team, prof.identityName)
-		if err := pickExtensionProfiles(c, exts, c.IOS.Distribution, "", prof); err != nil {
-			return nil, err
-		}
-		for _, e := range exts {
-			logf("Signing %s with %q (%s)", e.name, e.prof.name, e.prof.kind)
 		}
 	}
 	name := "ios-arm64"
@@ -627,9 +762,10 @@ func buildIOS(c *Config, opts buildOptions, simulator bool) ([]string, error) {
 	}
 	if err == nil {
 		tk.set("signing")
-		if simulator {
+		switch {
+		case simulator:
 			err = signForSimulator(bundle)
-		} else {
+		case prof != nil:
 			err = prof.sign(opts.work, bundle, c, exts)
 		}
 	}
@@ -646,6 +782,30 @@ func buildIOS(c *Config, opts buildOptions, simulator bool) ([]string, error) {
 		return nil, err
 	}
 	return []string{filepath.Join(out, filepath.Base(artifact))}, nil
+}
+
+// signingProfile picks the provisioning profiles that sign the app for
+// devices, and its extensions: none for an unsigned build.
+func signingProfile(c *Config, exts []*iosExtension) (*profile, error) {
+	if c.IOS.Distribution == "unsigned" {
+		logf("Not signing: ios.distribution is unsigned")
+		return nil, nil
+	}
+	prof, err := pickProfile(c, c.IOS.Distribution, "")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := prof.signingEntitlements(c); err != nil {
+		return nil, err
+	}
+	logf("Signing with %q (%s, team %s) as %s", prof.name, prof.kind, prof.team, prof.identityName)
+	if err := pickExtensionProfiles(c, exts, c.IOS.Distribution, "", prof); err != nil {
+		return nil, err
+	}
+	for _, e := range exts {
+		logf("Signing %s with %q (%s)", e.name, e.prof.name, e.prof.kind)
+	}
+	return prof, nil
 }
 
 func runQuiet(name string, args ...string) error {
@@ -767,7 +927,7 @@ func identities() map[string]string {
 	out, _ := exec.Command("security", "find-identity", "-v", "-p", "codesigning").Output()
 	m := map[string]string{}
 	re := regexp.MustCompile(`\d+\) ([0-9A-F]{40}) "(.+)"`)
-	for _, l := range strings.Split(string(out), "\n") {
+	for l := range strings.SplitSeq(string(out), "\n") {
 		if s := re.FindStringSubmatch(l); s != nil {
 			m[s[1]] = s[2]
 		}
@@ -931,9 +1091,7 @@ func (p *profile) appIDPrefix() string {
 // wildcards become the app's identifier and domains.
 func (p *profile) signingEntitlements(c *Config) (map[string]any, error) {
 	ent := make(map[string]any, len(p.entitlements)+1)
-	for k, v := range p.entitlements {
-		ent[k] = v
-	}
+	maps.Copy(ent, p.entitlements)
 	// A wildcard profile's app ID becomes the app's.
 	ent["application-identifier"] = p.appIDPrefix() + "." + c.Identifier
 	// A plugin's need shows now, not as the app first asks for it on a phone.

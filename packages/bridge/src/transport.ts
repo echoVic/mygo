@@ -1,14 +1,26 @@
+import { fetchTransport, ipcURL } from "./ipc";
+import type { IPCConfig } from "./types";
+
 /** How a page posts to Go: WebKit's message handler, Android's, or WebView2's. */
 export interface Transport {
-  post(message: string): void;
+  /** Posts a message; an urgent one may overtake those waiting (ipc.ts). */
+  post(message: string, urgent?: boolean): void;
   /** Posts File objects along with a message (WebView2). */
   postWithFiles?(message: string, files: FileList): void;
+  /** The page is left, or shows again from the back-forward cache. */
+  hide?(): void;
+  show?(): void;
 }
 
-/** The page's way to Go, or null outside a MyGo window. */
-export function transport(w: any): Transport | null {
+/** The page's way to Go, or null outside a MyGo window. With ipc, WebKit's
+ * messages go with fetch (ipc.ts), as the bridge's do on older WebKit. */
+export function transport(w: any, ipc?: IPCConfig): Transport | null {
   const handler = w.webkit?.messageHandlers?.mygo;
-  if (handler) return { post: (m) => handler.postMessage(m) };
+  if (handler) {
+    const post = (m: string) => handler.postMessage(m);
+    const url = ipc && typeof fetch === "function" ? ipcURL(ipc, w.location) : null;
+    return url ? fetchTransport(url, post) : { post };
+  }
   // Android's web view: the host's JavaScript interface.
   const android = w.mygoAndroid;
   if (android) return { post: (m) => android.postMessage(m) };

@@ -203,7 +203,7 @@ func fullScreenHidesToolbar(w *mygo.Window) (hides bool, supported bool) {
 }
 
 func trafficLights(w *mygo.Window) (x, y float64, supported bool) {
-	mygo.RunOnMain(func() { x, y = darwin.TestTrafficLights(w.NativeHandle()) })
+	mygo.RunOnMain(func() { x, y = darwin.TestWindowButtonPosition(w.NativeHandle(), 0) })
 	return x, y, true
 }
 
@@ -250,6 +250,12 @@ func clickAndType(w *mygo.Window, x, y float64, text string) (ok bool) {
 // through the input method.
 func pressKey(w *mygo.Window, code uint16, chars string) (ok bool) {
 	mygo.RunOnMain(func() { ok = darwin.TestKey(w.NativeHandle(), code, chars) })
+	return ok
+}
+
+// pressKeyFlags is pressKey with the modifier flags (NSEventModifierFlags) held.
+func pressKeyFlags(w *mygo.Window, code uint16, chars string, flags uint) (ok bool) {
+	mygo.RunOnMain(func() { ok = darwin.TestKeyFlags(w.NativeHandle(), code, chars, flags) })
 	return ok
 }
 
@@ -376,6 +382,10 @@ func popupMenus() ([][]string, bool)                 { return nil, false }
 func choosePopupItem(string) bool                    { return false }
 func popupItemEnabled(string) (bool, bool)           { return false, false }
 
+// keyboardTarget would say where keys typed now go, which only Windows'
+// tests ask the system.
+func keyboardTarget(*mygo.Window) string { return "" }
+
 // pressEscape presses Escape in the key window, as the keyboard does.
 func pressEscape(*mygo.Window) bool {
 	mygo.RunOnMain(func() { darwin.TestAppKey(53, "\x1b") })
@@ -406,6 +416,13 @@ func panelStyles(*mygo.Window) (bool, bool, bool, bool) { return false, false, f
 func throttlingOff(w *mygo.Window, webView bool) (off bool, settings int) {
 	mygo.RunOnMain(func() { off, settings = darwin.TestBackgroundThrottlingOff(w.NativeHandle(), webView) })
 	return off, settings
+}
+
+// highRefreshRate reports whether the page of w, or with webView 0 or more
+// of its web view of that index, has WebKit's 60 FPS preference disabled.
+func highRefreshRate(w *mygo.Window, webView int) (enabled, supported bool) {
+	mygo.RunOnMain(func() { enabled, supported = darwin.TestHighRefreshRate(w.NativeHandle(), webView) })
+	return enabled, supported
 }
 
 // mockCapture gives a window's page WebKit's mock camera and microphone.
@@ -529,3 +546,15 @@ func requireForeground(_ *testing.T, w *mygo.Window) { w.Focus() }
 // Only X servers keep a keyboard's state for the tests after a test: see
 // left_behind_linux_test.go.
 func keyboardState() (state string, restore func()) { return "", func() {} }
+
+// shownOnScreen returns at once: AppKit shows a window as it orders it in,
+// and clicks reach it before its first frame.
+func shownOnScreen(*testing.T, *mygo.Window) {}
+
+// pointerOnContent moves nothing here: tests that open something under
+// the pointer leave it where it is.
+func pointerOnContent(*mygo.Window, float64, float64) {}
+
+// accessCan reports whether assistive technology can do an action: on
+// macOS, all the tests do.
+func accessCan(string) bool { return true }

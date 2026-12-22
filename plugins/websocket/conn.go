@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -62,14 +63,18 @@ type conn struct {
 	max    int64 // the most bytes a message may have
 
 	wmu       sync.Mutex // writes
-	closeSent bool
+	closeSent atomic.Bool
 
 	// Messages the page sends are written in the order it sent them: next
 	// is the sequence number of the next one.
-	mu   sync.Mutex
-	cond sync.Cond
-	next int64
-	done bool
+	mu      sync.Mutex
+	cond    sync.Cond
+	next    int64
+	sending bool
+	done    bool
+	// The last ping without a pong yet, and whether one is being written.
+	ping    []byte
+	ponging bool
 
 	once sync.Once
 }
@@ -150,21 +155,30 @@ func dial(ctx context.Context, client *http.Client, rawURL string, protocols []s
 	if res.StatusCode != http.StatusSwitchingProtocols {
 		return fail("the server answered the handshake with %s", res.Status)
 	}
-	if !strings.EqualFold(res.Header.Get("Upgrade"), "websocket") || !hasToken(res.Header.Get("Connection"), "upgrade") {
+	if !hasToken(res.Header.Values("Upgrade"), "websocket") || !hasToken(res.Header.Values("Connection"), "upgrade") {
 		return fail("the server did not upgrade the connection to WebSocket")
 	}
-	if res.Header.Get("Sec-WebSocket-Accept") != acceptKey(key) {
+	if accepts := res.Header.Values("Sec-WebSocket-Accept"); len(accepts) != 1 || accepts[0] != acceptKey(key) {
 		return fail("the server answered with a wrong Sec-WebSocket-Accept")
 	}
-	protocol := res.Header.Get("Sec-WebSocket-Protocol")
+	protoVals := res.Header.Values("Sec-WebSocket-Protocol")
+	if len(protoVals) > 1 {
+		return fail("the server answered with multiple Sec-WebSocket-Protocol headers")
+	}
+	protocol := ""
+	if len(protoVals) == 1 {
+		protocol = protoVals[0]
+	}
 	if len(protocols) > 0 && protocol == "" {
 		return fail("the server did not select a requested subprotocol")
 	}
 	if protocol != "" && !slices.Contains(protocols, protocol) {
 		return fail("the server chose subprotocol %q, which was not requested", protocol)
 	}
-	if res.Header.Get("Sec-WebSocket-Extensions") != "" {
-		return fail("the server chose extensions, which were not requested")
+	for _, ext := range res.Header.Values("Sec-WebSocket-Extensions") {
+		if strings.TrimSpace(ext) != "" {
+			return fail("the server chose extensions, which were not requested")
+		}
 	}
 	rwc, ok := res.Body.(io.ReadWriteCloser)
 	if !ok {
@@ -173,10 +187,12 @@ func dial(ctx context.Context, client *http.Client, rawURL string, protocols []s
 	return newConn(rwc, nil, false, max), protocol, nil
 }
 
-func hasToken(header, token string) bool {
-	for t := range strings.SplitSeq(header, ",") {
-		if strings.EqualFold(strings.TrimSpace(t), token) {
-			return true
+func hasToken(headers []string, token string) bool {
+	for _, header := range headers {
+		for t := range strings.SplitSeq(header, ",") {
+			if strings.EqualFold(strings.TrimSpace(t), token) {
+				return true
+			}
 		}
 	}
 	return false
@@ -223,8 +239,16 @@ func (c *conn) readFrame() (fin bool, op byte, payload []byte, err error) {
 			return false, 0, nil, err
 		}
 	}
-	payload = make([]byte, n)
-	if _, err := io.ReadFull(c.br, payload); err != nil {
+	// A frame's length is the sender's claim: past 64 KiB the payload
+	// grows as its bytes arrive, so a header claiming the limit doesn't
+	// take that much memory before a byte of it is sent.
+	if n <= 64<<10 {
+		payload = make([]byte, n)
+		_, err = io.ReadFull(c.br, payload)
+	} else if payload, err = io.ReadAll(io.LimitReader(c.br, int64(n))); err == nil && uint64(len(payload)) < n {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
 		return false, 0, nil, err
 	}
 	if c.server {
@@ -245,9 +269,7 @@ func (c *conn) readMessage() (op byte, data []byte, err error) {
 		}
 		switch op {
 		case opPing:
-			if err := c.writeFrame(opPong, p); err != nil && err != errClosed {
-				return 0, nil, err
-			}
+			c.pong(p)
 			continue
 		case opPong:
 			continue
@@ -265,7 +287,7 @@ func (c *conn) readMessage() (op byte, data []byte, err error) {
 		default:
 			return 0, nil, protocolError("unknown opcode %d", op)
 		}
-		if int64(len(data)+len(p)) > c.max {
+		if int64(len(p)) > c.max-int64(len(data)) {
 			return 0, nil, &failure{closeTooBig, fmt.Sprintf("message over %d bytes", c.max)}
 		}
 		data = append(data, p...)
@@ -286,11 +308,11 @@ func (c *conn) readMessage() (op byte, data []byte, err error) {
 func (c *conn) writeFrame(op byte, p []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	if c.closeSent {
+	if c.closeSent.Load() {
 		return errClosed
 	}
 	if op == opClose {
-		c.closeSent = true
+		c.closeSent.Store(true)
 	}
 	b := make([]byte, 0, 14+len(p))
 	b = append(b, 0x80|op)
@@ -322,6 +344,33 @@ func (c *conn) writeFrame(op byte, p []byte) error {
 	return err
 }
 
+// pong answers a ping without waiting for the writes before, which may last
+// until the server reads: one that writes meanwhile needs c to read. Of the
+// pings that come while it waits, the last gets the answer, as it may (RFC
+// 6455, section 5.5.3).
+func (c *conn) pong(p []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ping = p
+	if c.ponging {
+		return
+	}
+	c.ponging = true
+	go func() {
+		for {
+			c.mu.Lock()
+			p := c.ping
+			c.ping = nil
+			c.ponging = p != nil
+			c.mu.Unlock()
+			if p == nil {
+				return
+			}
+			c.writeFrame(opPong, p)
+		}
+	}()
+}
+
 // writeClose sends a close frame, unless one was sent. A code of
 // closeNoStatus sends none.
 func (c *conn) writeClose(code int, reason string) error {
@@ -334,11 +383,7 @@ func (c *conn) writeClose(code int, reason string) error {
 }
 
 // closing reports whether a close frame was sent.
-func (c *conn) closing() bool {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	return c.closeSent
-}
+func (c *conn) closing() bool { return c.closeSent.Load() }
 
 // parseClose returns the code and reason of a close frame's payload.
 func parseClose(p []byte) (int, string, error) {
@@ -371,28 +416,34 @@ func validCloseCode(code int) bool {
 // inTurn runs fn once the messages sent before the seq-th are written.
 func (c *conn) inTurn(seq int64, fn func() error) error {
 	c.mu.Lock()
-	for c.next != seq && !c.done {
+	for (c.next < seq || (c.next == seq && c.sending)) && !c.done {
 		c.cond.Wait()
 	}
 	if c.done {
 		c.mu.Unlock()
 		return errClosed
 	}
+	if seq < c.next {
+		c.mu.Unlock()
+		return fmt.Errorf("websocket: stale send sequence %d (next %d)", seq, c.next)
+	}
+	c.sending = true
 	c.mu.Unlock()
-	err := fn()
-	c.mu.Lock()
-	c.next++
-	c.mu.Unlock()
-	c.cond.Broadcast()
-	return err
+	defer func() {
+		c.mu.Lock()
+		c.sending = false
+		c.next++
+		c.mu.Unlock()
+		c.cond.Broadcast()
+	}()
+	return fn()
 }
 
-// close starts the closing handshake: the connection is dropped if the
-// server does not finish it in time.
+// close starts the closing handshake, or finishes it: the connection is
+// dropped if the server does not read or answer in time.
 func (c *conn) close(code int, reason string, timeout time.Duration) error {
-	err := c.writeClose(code, reason)
 	time.AfterFunc(timeout, c.terminate)
-	return err
+	return c.writeClose(code, reason)
 }
 
 // terminate drops the connection.

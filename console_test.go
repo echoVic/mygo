@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo/internal/bridge"
 	"github.com/egoist/mygo/internal/fake"
+	"github.com/egoist/mygo/protocol"
 )
 
 // consoleConfig returns the configuration of the console script in src,
@@ -211,10 +212,10 @@ func TestPageConsoleMessageClosed(t *testing.T) {
 // message names the app's URLs, as Page.URL does, in its place and its
 // stack, and keeps its text as the page wrote it.
 func TestPageConsoleMessageSchemeHosts(t *testing.T) {
-	if err := Protocol.Handle("assets", http.NotFoundHandler()); err != nil {
+	if err := protocol.Handle("assets", http.NotFoundHandler()); err != nil {
 		t.Fatal(err)
 	}
-	defer Protocol.Unhandle("assets")
+	defer protocol.Unhandle("assets")
 	defer func(v bool) { schemeHosts = v }(schemeHosts)
 	schemeHosts = true // as on Windows
 	w, fw := readyWindow(t, WindowOptions{Hidden: true})

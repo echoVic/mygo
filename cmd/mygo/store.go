@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -341,9 +342,7 @@ func (p *playClient) call(ctx context.Context, action, method, path string, head
 	}
 	req.ContentLength = size
 	req.Header.Set("Authorization", "Bearer "+p.token)
-	for k, v := range header {
-		req.Header[k] = v
-	}
+	maps.Copy(req.Header, header)
 	resp, err := p.http.Do(req)
 	if err != nil {
 		return err
@@ -496,6 +495,7 @@ func readPlayServiceAccount() (*playServiceAccount, error) {
 
 // publishGooglePlay uploads the .aab to a track of the app.
 func publishGooglePlay(c *Config, file, track, status string) error {
+	c = c.forAndroid()
 	aab, err := storeArtifact(c, file, "android", ".aab", "mygo build -platform android")
 	if err != nil {
 		return err

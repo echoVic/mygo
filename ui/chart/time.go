@@ -24,13 +24,19 @@ type Time struct {
 // NewTime returns a time scale from from to to.
 func NewTime(from, to time.Time) Time { return Time{From: from, To: to} }
 
+// Sub clips spans longer than 292 years. Subtract the seconds before
+// converting to float64 so nearby instants stay distinct too.
+func elapsedNanos(from, to time.Time) float64 {
+	return float64(to.Unix()-from.Unix())*1e9 + float64(to.Nanosecond()-from.Nanosecond())
+}
+
 // At returns where t is along the plot.
 func (s Time) At(t time.Time) float32 {
-	span := s.To.Sub(s.From)
+	span := elapsedNanos(s.From, s.To)
 	if span == 0 {
 		return 0.5
 	}
-	return float32(float64(t.Sub(s.From)) / float64(span))
+	return float32(elapsedNanos(s.From, t) / span)
 }
 
 // Span returns the stretch from a to b along the plot.
@@ -38,7 +44,13 @@ func (s Time) Span(a, b time.Time) Span { return Span{s.At(a), s.At(b)} }
 
 // Invert returns the time at f along the plot.
 func (s Time) Invert(f float32) time.Time {
-	return s.From.Add(time.Duration(float64(f) * float64(s.To.Sub(s.From))))
+	// Scale seconds and nanoseconds separately so a long span doesn't
+	// round away the fractional second at either end.
+	seconds := float64(s.To.Unix() - s.From.Unix())
+	whole := int64(float64(f) * seconds)
+	frac := math.FMA(float64(f), seconds, -float64(whole))
+	ns := frac*1e9 + float64(f)*float64(s.To.Nanosecond()-s.From.Nanosecond())
+	return time.Unix(s.From.Unix()+whole, int64(s.From.Nanosecond())+int64(ns)).In(s.From.Location())
 }
 
 // unit is a calendar unit of time ticks.
@@ -84,17 +96,30 @@ var intervals = []interval{
 // as d3-time's tickInterval: the one closest to the span over count, in
 // years beyond them and milliseconds below them.
 func tickInterval(lo, hi time.Time, count int) interval {
-	target := time.Duration(float64(hi.Sub(lo)) / float64(max(1, count)))
-	i := sort.Search(len(intervals), func(i int) bool { return intervals[i].d > target })
+	// The span in milliseconds, as d3 keeps it: one of centuries is more than
+	// a time.Duration holds, and still has an interval.
+	target := float64(hi.UnixMilli()-lo.UnixMilli()) * float64(time.Millisecond) / float64(max(1, count))
+	i := sort.Search(len(intervals), func(i int) bool { return float64(intervals[i].d) > target })
 	switch {
 	case i == len(intervals):
-		n := tickStep(float64(lo.Year()), float64(hi.Year())+float64(hi.YearDay())/366, float64(count))
+		// The years of a year's step count from the epoch, as d3's, and
+		// not from the first year of the domain: a 365-day year makes
+		// 2019 49.4 of them, and it is the fraction that picks the step.
+		from := float64(lo.UnixMilli()) / float64(year.Milliseconds())
+		to := float64(hi.UnixMilli()) / float64(year.Milliseconds())
+		n := tickStep(from, to, float64(count))
 		return interval{unitYear, max(1, int(math.Round(n))), year}
 	case i == 0:
-		n := tickStep(0, float64(hi.Sub(lo).Milliseconds()), float64(count))
+		// So do the milliseconds of one, which d3 picks over the times
+		// themselves: such a step that would leave fewer than two ticks
+		// halves, so a span of no more than a second still has one.
+		n := tickStep(float64(lo.UnixMilli()), float64(hi.UnixMilli()), float64(count))
+		if !(n > 0) { // no time between them, or of no length
+			n = 1
+		}
 		return interval{unitMilli, max(1, int(math.Round(n))), time.Millisecond}
 	}
-	if float64(target)/float64(intervals[i-1].d) < float64(intervals[i].d)/float64(target) {
+	if target/float64(intervals[i-1].d) < float64(intervals[i].d)/target {
 		return intervals[i-1]
 	}
 	return intervals[i]
@@ -115,17 +140,44 @@ func (iv interval) floor(t time.Time) time.Time {
 	case unitMinute:
 		return time.Date(y, mo, d, h, mi-mi%iv.n, 0, 0, loc)
 	case unitHour:
-		return time.Date(y, mo, d, h-h%iv.n, 0, 0, 0, loc)
+		for p := pastHour(t); p != 0 || t.Hour()%iv.n != 0; p = pastHour(t) {
+			if p == 0 {
+				p = time.Hour
+			}
+			t = t.Add(-p)
+		}
+		return t
 	case unitDay:
-		return time.Date(y, mo, d-(d-1)%iv.n, 0, 0, 0, 0, loc)
+		return dayStart(y, mo, d-(d-1)%iv.n, loc)
 	case unitWeek: // weeks start on Sunday, as d3's timeWeek
-		return time.Date(y, mo, d-int(t.Weekday()), 0, 0, 0, 0, loc)
+		return dayStart(y, mo, d-int(t.Weekday()), loc)
 	case unitMonth:
 		m := int(mo) - 1
-		return time.Date(y, time.Month(m-m%iv.n+1), 1, 0, 0, 0, 0, loc)
-	default:
-		return time.Date(y-y%iv.n, 1, 1, 0, 0, 0, 0, loc)
+		return dayStart(y, time.Month(m-m%iv.n+1), 1, loc)
+	default: // floored, as d3's: the year -500 in steps of 1000 is -1000
+		r := y % iv.n
+		if r < 0 {
+			r += iv.n
+		}
+		return dayStart(y-r, 1, 1, loc)
 	}
+}
+
+// pastHour returns how far t is past a whole hour of its clock.
+func pastHour(t time.Time) time.Duration {
+	_, mi, s := t.Clock()
+	return time.Duration(mi)*time.Minute + time.Duration(s)*time.Second + time.Duration(t.Nanosecond())
+}
+
+// dayStart returns a day's midnight, or what clocks skip to over it, where
+// time.Date may give a time of the day before.
+func dayStart(y int, mo time.Month, d int, loc *time.Location) time.Time {
+	t := time.Date(y, mo, d, 0, 0, 0, 0, loc)
+	ty, tmo, td := t.Date()
+	if time.Date(ty, tmo, td, 0, 0, 0, 0, time.UTC).Before(time.Date(y, mo, d, 0, 0, 0, 0, time.UTC)) {
+		_, t = t.ZoneBounds()
+	}
+	return t
 }
 
 // next returns the round time of the interval after t, a round time.
@@ -135,25 +187,70 @@ func (iv interval) next(t time.Time) time.Time {
 		return t.Add(time.Duration(iv.n) * time.Millisecond)
 	case unitSecond, unitMinute:
 		return t.Add(iv.d)
-	case unitHour:
-		y, mo, d := t.Date()
-		return time.Date(y, mo, d, t.Hour()+iv.n, 0, 0, 0, t.Location())
+	case unitHour: // by the hours that pass, as clocks may skip the next
+		for {
+			t = t.Add(time.Hour - pastHour(t))
+			if pastHour(t) == 0 && t.Hour()%iv.n == 0 {
+				return t
+			}
+		}
 	case unitDay:
 		y, mo, d := t.Date()
-		n := time.Date(y, mo, d+iv.n, 0, 0, 0, 0, t.Location())
+		n := dayStart(y, mo, d+iv.n, t.Location())
 		if n.Month() != mo { // days of a month count from its first
-			n = time.Date(n.Year(), n.Month(), 1, 0, 0, 0, 0, t.Location())
+			n = dayStart(n.Year(), n.Month(), 1, t.Location())
 		}
 		return n
 	case unitWeek:
 		y, mo, d := t.Date()
-		return time.Date(y, mo, d+7*iv.n, 0, 0, 0, 0, t.Location())
+		return dayStart(y, mo, d+7*iv.n, t.Location())
 	case unitMonth:
 		y, mo, _ := t.Date()
-		return time.Date(y, mo+time.Month(iv.n), 1, 0, 0, 0, 0, t.Location())
+		return dayStart(y, mo+time.Month(iv.n), 1, t.Location())
 	default:
-		return time.Date(t.Year()+iv.n, 1, 1, 0, 0, 0, 0, t.Location())
+		return dayStart(t.Year()+iv.n, 1, 1, t.Location())
 	}
+}
+
+// ceil returns the earliest round time of the interval at or after t.
+func (iv interval) ceil(t time.Time) time.Time {
+	f := iv.floor(t)
+	if f.Equal(t) {
+		return t
+	}
+	return iv.next(f)
+}
+
+// Nice extends the domain to round times, as Linear.Nice extends it to round
+// values: the start goes back to the first round time of the interval of
+// about count ticks and the end forward to the next, so the plot begins and
+// ends on a midnight, an hour, the first of a month, whichever the span
+// calls for:
+//
+//	x := chart.NewTime(start, end).Nice(6)
+//
+// It rounds once, as d3's does, so the niced domain's Ticks can step
+// coarser and leave its ends unmarked, mostly for a count of one or two.
+// A domain of no time, or a count of no ticks, is unchanged.
+func (s Time) Nice(count int) Time {
+	if count <= 0 {
+		return s
+	}
+	lo, hi := s.From, s.To
+	reverse := hi.Before(lo)
+	if reverse {
+		lo, hi = hi, lo
+	}
+	if !lo.Before(hi) {
+		return s
+	}
+	iv := tickInterval(lo, hi, count)
+	lo, hi = iv.floor(lo), iv.ceil(hi)
+	if reverse {
+		lo, hi = hi, lo
+	}
+	s.From, s.To = lo, hi
+	return s
 }
 
 // Ticks returns about count round times within the domain.

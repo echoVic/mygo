@@ -385,8 +385,8 @@ func inkBox(t *testing.T, font uintptr, text string, dpi int) (width, height int
 	procGdiFlush.Call()
 	procSelectObject.Call(img.dc, old)
 	top, bottom, left, right := int32(1<<30), int32(-1), int32(1<<30), int32(-1)
-	for y := int32(0); y < h; y++ {
-		for x := int32(0); x < w; x++ {
+	for y := range h {
+		for x := range w {
 			if img.px[y*w+x]&0xFFFFFF != 0xFFFFFF {
 				top, bottom = min(top, y), max(bottom, y)
 				left, right = min(left, x), max(right, x)
@@ -394,4 +394,98 @@ func inkBox(t *testing.T, font uintptr, text string, dpi int) (width, height int
 		}
 	}
 	return right - left + 1, bottom - top + 1
+}
+
+// The items of a popup are measured and drawn at the DPI of the monitor it
+// shows on, not at its owner's: the hidden application window, which owns
+// the menus of trays and those without a window, keeps the DPI of the
+// monitor at 0,0 as the app started (#2226).
+func TestPopupItemsAtTheirMonitorsDPI(t *testing.T) {
+	if err := registerClasses(); err != nil {
+		t.Fatal(err)
+	}
+	owner := createWindow(0, appClass, "", wsOverlapped, 0, 0, 0, 0, 0)
+	if owner == 0 {
+		t.Fatal("cannot create the window")
+	}
+	defer procDestroyWindow.Call(owner)
+	popup := dpiOf(owner) * 2 // another monitor's
+	b := &Backend{menuFonts: map[int]menuFonts{}, popupDPI: popup}
+	defer b.dropMenuFonts()
+	for _, l := range []*menuLook{{label: "Quit"}, {separator: true}} {
+		var mis measureItemStruct
+		b.measureItem(owner, l, &mis)
+		top, bottom := l.padding(popup)
+		height := toPx(menuItemHeight, popup)
+		if l.separator {
+			height = toPx(menuSeparatorHeight, popup)
+		}
+		if want := uint32(height + top + bottom); mis.ItemHeight != want || l.dpi != popup {
+			t.Errorf("separator %v: measured %d high at %d DPI, want %d at %d", l.separator, mis.ItemHeight, l.dpi, want, popup)
+		}
+	}
+	b.popupDPI = 0 // a menu bar's: its window's
+	l := &menuLook{label: "Quit"}
+	var mis measureItemStruct
+	b.measureItem(owner, l, &mis)
+	if l.dpi != dpiOf(owner) {
+		t.Errorf("a menu bar's item measured at %d DPI, want its window's %d", l.dpi, dpiOf(owner))
+	}
+}
+
+func TestCJKFace(t *testing.T) {
+	for _, c := range []struct {
+		label string
+		langs []string
+		want  string
+	}{
+		{"Open the window", []string{"zh-Hans-CN"}, ""},
+		{"新对话", []string{"en-US", "zh-Hans-CN"}, "Microsoft YaHei UI"},
+		{"新对话", []string{"en-US"}, "Microsoft YaHei UI"},
+		{"新对话", []string{"kok-IN"}, "Microsoft YaHei UI"},
+		{"新對話", []string{"zh-Hant-TW"}, "Microsoft JhengHei UI"},
+		{"新對話", []string{"en-US", "zh-HK"}, "Microsoft JhengHei UI"},
+		{"新規", []string{"ja-JP"}, "Yu Gothic UI"},
+		{"新規ファイル", []string{"en-US"}, "Yu Gothic UI"},
+		{"ファイル", []string{"en-US"}, "Yu Gothic UI"},
+		{"새 대화", []string{"en-US"}, "Malgun Gothic"},
+		{"打开 Claude Code", []string{"en-US", "zh-CN"}, "Microsoft YaHei UI"},
+	} {
+		if got := cjkFace(c.label, c.langs); got != c.want {
+			t.Errorf("cjkFace(%q, %q) = %q, want %q", c.label, c.langs, got, c.want)
+		}
+	}
+}
+
+// A label in Chinese is drawn in the face Windows links for it, not in
+// Segoe UI Variable, whose fallback drew its first character larger at
+// 125% and 150%; a Latin one keeps the text's font.
+func TestMenuCJKLabelFont(t *testing.T) {
+	b := &Backend{themeSource: "light"}
+	defer b.dropMenuFonts()
+	f := b.menuFace(dpiOf(0))
+	if f.cjk == nil {
+		t.Skip("the labels are not in Segoe UI Variable here")
+	}
+	if got := f.labelFont("Open"); got != f.text {
+		t.Error("a Latin label left the text's font")
+	}
+	face := cjkFace("新对话", f.langs)
+	font := f.labelFont("新对话")
+	if font == f.text {
+		t.Skipf("%s is not installed", face)
+	}
+	if !fontFace(font, face) {
+		t.Errorf("a Chinese label is not in %s", face)
+	}
+	if again := f.labelFont("退出"); face == cjkFace("退出", f.langs) && again != font {
+		t.Error("the face was made again")
+	}
+	// The app's own languages take precedence over the user's for Han labels.
+	ja := &Backend{themeSource: "light", languages: []string{"ja-JP"}}
+	defer ja.dropMenuFonts()
+	fj := ja.menuFace(dpiOf(0))
+	if got := fj.labelFont("新規"); got != fj.text && !fontFace(got, "Yu Gothic UI") {
+		t.Error("a Japanese app's Han label did not use Yu Gothic UI")
+	}
 }

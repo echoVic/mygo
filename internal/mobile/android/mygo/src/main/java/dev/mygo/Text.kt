@@ -4,8 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PorterDuff
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.fonts.FontStyle
+import android.graphics.fonts.SystemFonts
 import android.os.Build
 import java.io.File
 import java.nio.ByteBuffer
@@ -27,7 +32,60 @@ object Text {
     private val faces = HashMap<String, Typeface>()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
     private val bounds = Rect()
+    private val inkPath = Path()
+    private val ink = RectF()
     private var bitmap: Bitmap? = null
+    private var canvas: Canvas? = null
+    private var pixelBuf: ByteBuffer? = null
+
+    private val systemMono: Typeface by lazy {
+        if (isMonospaced(Typeface.MONOSPACE)) return@lazy Typeface.MONOSPACE
+        if (Build.VERSION.SDK_INT >= 29) {
+            val candidates = try {
+                SystemFonts.getAvailableFonts()
+                    .filter { f ->
+                        val name = f.file?.name?.lowercase() ?: return@filter false
+                        name.contains("mono") && f.style.slant == FontStyle.FONT_SLANT_UPRIGHT
+                    }
+                    .sortedBy { abs(it.style.weight - FontStyle.FONT_WEIGHT_NORMAL) }
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            for (font in candidates) {
+                val file = font.file ?: continue
+                try {
+                    val tf = Typeface.createFromFile(file)
+                    if (isMonospaced(tf)) return@lazy tf
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        for (path in arrayOf(
+            "/system/fonts/DroidSansMono.ttf",
+            "/system/fonts/RobotoMono-Regular.ttf",
+            "/system/fonts/CutiveMono.ttf",
+        )) {
+            val file = File(path)
+            if (file.isFile) {
+                try {
+                    val tf = Typeface.createFromFile(file)
+                    if (isMonospaced(tf)) return@lazy tf
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        Typeface.MONOSPACE
+    }
+
+    private fun isMonospaced(tf: Typeface): Boolean {
+        val p = Paint().apply {
+            typeface = tf
+            textSize = 100f
+        }
+        val wi = p.measureText("i")
+        val ww = p.measureText("W")
+        return wi > 0f && abs(ww - wi) < 0.5f
+    }
 
     /** The typeface of a CSS-like list of families, at a weight. */
     private fun typeface(families: String, weight: Long, italic: Boolean): Typeface {
@@ -39,7 +97,7 @@ object Text {
             base = registered[f]?.let { nearest(it, weight, italic) } ?: when (f.lowercase()) {
                 "", "system-ui", "sans-serif", "ui-sans-serif", "-apple-system" -> Typeface.SANS_SERIF
                 "serif", "ui-serif" -> Typeface.SERIF
-                "monospace", "ui-monospace" -> Typeface.MONOSPACE
+                "monospace", "ui-monospace" -> systemMono
                 else -> Typeface.create(f, Typeface.NORMAL).takeIf { it != Typeface.DEFAULT }
             }
             if (base != null) break
@@ -91,8 +149,8 @@ object Text {
         val r = TextMetricsReply()
         r.ascent = -m.ascent.toDouble()
         r.descent = m.descent.toDouble()
-        p.getTextBounds("x", 0, 1, bounds)
-        r.xHeight = -bounds.top.toDouble()
+        r.xHeight = inkTop(p, "x")
+        r.capHeight = inkTop(p, "H")
         if (Build.VERSION.SDK_INT >= 29) {
             r.underlinePosition = p.underlinePosition.toDouble()
             r.underlineThickness = p.underlineThickness.toDouble()
@@ -103,6 +161,15 @@ object Text {
             r.strikePosition = r.xHeight / 2
         }
         return r
+    }
+
+    // How high a glyph's outline reaches above the baseline, unrounded,
+    // as getTextBounds's whole pixels are not.
+    private fun inkTop(p: Paint, s: String): Double {
+        inkPath.reset()
+        p.getTextPath(s, 0, s.length, 0f, 0f, inkPath)
+        inkPath.computeBounds(ink, true)
+        return -ink.top.toDouble()
     }
 
     @Synchronized
@@ -132,7 +199,19 @@ object Text {
         val p = set(c.family, c.size, c.weight, c.italic, c.noKern)
         val chars = c.text.toCharArray()
         val out = FloatArray(chars.size)
-        p.getTextRunAdvances(chars, 0, chars.size, 0, chars.size, c.rtl, out, 0)
+        if (Build.VERSION.SDK_INT >= 29) {
+            p.getTextRunAdvances(chars, 0, chars.size, 0, chars.size, c.rtl, out, 0)
+        } else {
+            // Before Android 10 only the pen at each offset of the run is
+            // public: the advances are their differences, which sum to the
+            // same pens at the clusters' bounds.
+            var pen = 0f
+            for (i in chars.indices) {
+                val next = p.getRunAdvance(chars, 0, chars.size, 0, chars.size, c.rtl, i + 1)
+                out[i] = next - pen
+                pen = next
+            }
+        }
         val r = TextAdvancesReply()
         r.advances = DoubleArray(out.size) { out[it].toDouble() }
         return r
@@ -176,13 +255,21 @@ object Text {
             bm?.recycle()
             bm = Bitmap.createBitmap(maxOf(w, bm?.width ?: 0, 64), maxOf(h, bm?.height ?: 0, 64), Bitmap.Config.ARGB_8888)
             bitmap = bm
+            canvas = Canvas(bm)
+            if (pixelBuf == null || pixelBuf!!.capacity() < bm.byteCount) {
+                pixelBuf = ByteBuffer.allocate(bm.byteCount)
+            }
         }
-        bm!!.eraseColor(Color.TRANSPARENT)
-        val canvas = Canvas(bm)
-        canvas.translate((c.dx - left).toFloat(), (-top).toFloat())
-        canvas.scale(s.toFloat(), s.toFloat())
-        if (run) canvas.drawTextRun(t, start, end, 0, t.length, 0f, 0f, c.rtl, p) else canvas.drawText(t, 0f, 0f, p)
-        val buf = ByteBuffer.allocate(bm.byteCount)
+        val cv = canvas!!
+        cv.save()
+        cv.clipRect(0, 0, w, h)
+        cv.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        cv.translate((c.dx - left).toFloat(), (-top).toFloat())
+        cv.scale(s.toFloat(), s.toFloat())
+        if (run) cv.drawTextRun(t, start, end, 0, t.length, 0f, 0f, c.rtl, p) else cv.drawText(t, 0f, 0f, p)
+        cv.restore()
+        val buf = pixelBuf!!
+        buf.clear()
         bm.copyPixelsToBuffer(buf)
         val px = buf.array()
         val stride = bm.width * 4
@@ -210,8 +297,8 @@ object Text {
             val i = y * stride + (x0 + x) * 4
             val a = px[i + 3].toInt() and 0xff
             if (a > 32) {
-                val far = { v: Int -> v < a - 24 }
-                if (far(px[i].toInt() and 0xff) || far(px[i + 1].toInt() and 0xff) || far(px[i + 2].toInt() and 0xff)) {
+                val lim = a - 24
+                if ((px[i].toInt() and 0xff) < lim || (px[i + 1].toInt() and 0xff) < lim || (px[i + 2].toInt() and 0xff) < lim) {
                     color = true
                     break@loop
                 }

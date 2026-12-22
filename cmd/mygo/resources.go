@@ -62,7 +62,7 @@ func platformDir(name string) (goos, goarch string, ok bool) {
 // directories named like theirs, which would ship to every platform.
 var (
 	osAliases   = map[string]string{"darwin": "darwin", "macos": "darwin", "mac": "darwin", "osx": "darwin", "linux": "linux", "windows": "windows", "win": "windows", "win32": "windows", "win64": "windows"}
-	archAliases = map[string]string{"x64": "amd64", "x86_64": "amd64", "aarch64": "arm64", "x86": "386", "ia32": "386", "i386": "386", "i686": "386"}
+	archAliases = map[string]string{"x64": "amd64", "x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64", "x86": "386", "ia32": "386", "i386": "386", "i686": "386"}
 )
 
 // platformDirTypo returns the platform directory that name, an entry of the
@@ -169,7 +169,7 @@ func matchSegments(pattern, name []string) bool {
 // validPattern reports whether p is a pattern of resourcesExclude:
 // segments that path.Match takes, or **, between single slashes.
 func validPattern(p string) bool {
-	for _, seg := range strings.Split(p, "/") {
+	for seg := range strings.SplitSeq(p, "/") {
 		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, `\`) {
 			return false
 		}
@@ -219,6 +219,10 @@ func (c *Config) resourcesWith(goos, goarch string, natives []source, reserved .
 	if icon := c.devIcon(); icon != "" {
 		devIcon = filepath.Clean(c.path(icon))
 	}
+	devICO := ""
+	if icon := c.Windows.Icon; icon != "" {
+		devICO = filepath.Clean(c.path(devIconPath(icon)))
+	}
 	for _, e := range entries {
 		name, path := e.Name(), filepath.Join(dir, e.Name())
 		// The sweep of resources/ takes the top level as it is: a hidden
@@ -227,7 +231,7 @@ func (c *Config) resourcesWith(goos, goarch string, natives []source, reserved .
 		if hiddenName(name) || m.filter.excludes(path, isDir(path)) {
 			continue
 		}
-		if filepath.Clean(path) == devIcon {
+		if clean := filepath.Clean(path); clean == devIcon || clean == devICO {
 			continue // the development app's icon, which no app reads
 		}
 		if _, _, ok := platformDir(name); ok {
@@ -372,6 +376,12 @@ func (m *merger) place(group []source) error {
 		m.list = append(m.list, r)
 		return nil
 	}
+	if same, err := m.sameDotfile(group); err != nil || same {
+		if same {
+			m.list = append(m.list, resource{name: first.name, src: first.path, nested: first.nested})
+		}
+		return err
+	}
 	var children []source
 	for i, s := range group {
 		dir, err := m.isDir(s)
@@ -396,6 +406,33 @@ func (m *merger) place(group []source) error {
 	}
 	m.list = append(m.list, resource{name: first.name})
 	return m.merge(children)
+}
+
+// sameDotfile reports whether the sources of a group are one dotfile that
+// directories which merge all hold, with the same contents, such as the
+// .gitkeep of an otherwise empty directory: it is installed once.
+func (m *merger) sameDotfile(group []source) (bool, error) {
+	first := group[0]
+	if !hiddenName(path.Base(first.name)) {
+		return false, nil
+	}
+	for _, s := range group {
+		if s.name != first.name || s.listed || !s.nested {
+			return false, nil
+		}
+		for _, p := range []string{s.path, s.amd64} {
+			if p == "" {
+				continue
+			}
+			if info, err := s.stat(p); err != nil || !info.Mode().IsRegular() {
+				return false, err
+			}
+			if same, err := sameContents(first.path, p); err != nil || !same {
+				return false, err
+			}
+		}
+	}
+	return true, nil
 }
 
 // isDir reports whether s is a directory: for a universal pair, both
@@ -457,32 +494,24 @@ func (m *merger) children(s source, nested bool) ([]source, error) {
 }
 
 // entryNames returns the names in dir that the app ships, sorted: not
-// those starting with a dot, nor those the filter excludes, whose links
-// are followed unless nested.
+// those starting with a dot, but the files when nested, as walk ships
+// them, nor those the filter excludes, whose links are followed unless
+// nested.
 func (m *merger) entryNames(dir string, nested bool) ([]string, error) {
-	names, err := entryNames(dir)
-	if err != nil {
-		return nil, err
-	}
-	return slices.DeleteFunc(names, func(n string) bool {
-		path := filepath.Join(dir, n)
-		info, err := source{nested: nested}.stat(path)
-		return m.filter.excludes(path, err == nil && info.IsDir())
-	}), nil
-}
-
-// entryNames returns the names in dir, sorted, but those starting with a
-// dot.
-func entryNames(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	var names []string
 	for _, e := range entries {
-		if !hiddenName(e.Name()) {
-			names = append(names, e.Name())
+		n := e.Name()
+		path := filepath.Join(dir, n)
+		info, err := source{nested: nested}.stat(path)
+		isDir := err == nil && info.IsDir()
+		if hiddenName(n) && (!nested || isDir) || nested && junkName(n) || m.filter.excludes(path, isDir) {
+			continue
 		}
+		names = append(names, n)
 	}
 	return names, nil
 }
@@ -828,15 +857,25 @@ func syncEntry(path, target, tmp string, info fs.FileInfo) error {
 			}
 		}
 		if err := renameResource(f.Name(), target); err != nil {
-			var link *os.LinkError
-			if errors.As(err, &link) {
+			if link, ok := errors.AsType[*os.LinkError](err); ok {
 				err = link.Err
 			}
-			return fmt.Errorf("%s changed, but %s cannot be replaced (%v): a program may have it open, such as one the app started", path, target, err)
+			return &resourceInUseError{path, target, err}
 		}
 		return nil
 	}
 	return fmt.Errorf("resource %s is not a regular file", path)
+}
+
+// resourceInUseError is a changed resource whose placed copy cannot be
+// replaced, as Windows keeps a file a program has open or runs.
+type resourceInUseError struct {
+	src, target string
+	err         error
+}
+
+func (e *resourceInUseError) Error() string {
+	return fmt.Sprintf("%s changed, but %s cannot be replaced (%v): a program may have it open, such as one the app started", e.src, e.target, e.err)
 }
 
 // copyResource copies a file or directory to dst like `cp -RH`: src itself
@@ -976,10 +1015,10 @@ func within(path, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// signNestedCode signs the code among the resources of a bundle, which
-// codesign --deep leaves alone: it only signs the bundle's code
-// directories, and notarization rejects unsigned code anywhere. Code is
-// signed from the inside out: Mach-O files, then the bundles holding them
+// signNestedCode signs code in a bundle's Resources and Frameworks before
+// the app itself. Notarization rejects unsigned code anywhere, including
+// resources that codesign --deep leaves alone. Code is signed from the inside
+// out: Mach-O files, then the bundles holding them
 // (apps, frameworks, plug-ins), whose signatures seal what they contain. A
 // real identity signs all of it in a production build. Ad hoc signing, and
 // a development build whatever its identity, only sign what has no valid
@@ -989,37 +1028,47 @@ func within(path, dir string) bool {
 // entitlements it is signed with, unless macos.helperEntitlements gives it
 // others.
 func signNestedCode(c *Config, app, identity string, production bool) error {
-	dir := filepath.Join(app, "Contents", "Resources")
 	type nested struct {
-		path, name string // name: the path in dir, with slashes
+		path, name string // name: the path in the root, with slashes
+		frameworks bool   // under Contents/Frameworks, not Resources
 		bundle     bool
 		signed     bool // a Mach-O file with a signature
 	}
 	var files, bundles []nested
-	err := walkResource(dir, func(path string, info fs.FileInfo) error {
-		rel, _ := filepath.Rel(dir, path)
-		n := nested{path: path, name: filepath.ToSlash(rel), bundle: info.IsDir()}
-		switch {
-		case info.Mode().IsRegular():
-			var ok bool
-			if ok, n.signed = machO(path); ok {
-				files = append(files, n)
+	for _, root := range []string{"Resources", "Frameworks"} {
+		dir := filepath.Join(app, "Contents", root)
+		if root == "Frameworks" {
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				continue
 			}
-		case info.IsDir() && isBundle(path):
-			bundles = append(bundles, n)
 		}
-		return nil
-	})
-	if err != nil {
-		return err
+		err := walkResource(dir, func(path string, info fs.FileInfo) error {
+			rel, _ := filepath.Rel(dir, path)
+			n := nested{path: path, name: filepath.ToSlash(rel), frameworks: root == "Frameworks", bundle: info.IsDir()}
+			switch {
+			case info.Mode().IsRegular():
+				var ok bool
+				if ok, n.signed = machO(path); ok {
+					files = append(files, n)
+				}
+			case info.IsDir() && isBundle(path):
+				bundles = append(bundles, n)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 	}
-	inside := func(bundle string, list []nested) bool {
-		return slices.ContainsFunc(list, func(n nested) bool { return strings.HasPrefix(n.name, bundle+"/") })
+	inside := func(bundle nested, list []nested) bool {
+		return slices.ContainsFunc(list, func(n nested) bool {
+			return n.frameworks == bundle.frameworks && strings.HasPrefix(n.name, bundle.name+"/")
+		})
 	}
 	list := slices.Clone(files)
 	for _, b := range bundles {
 		// Bundles without code, such as localizations, are resources.
-		if inside(b.name, files) {
+		if inside(b, files) {
 			list = append(list, b)
 		}
 	}
@@ -1033,7 +1082,7 @@ func signNestedCode(c *Config, app, identity string, production bool) error {
 	for name, file := range c.MacOS.HelperEntitlements {
 		name = filepath.ToSlash(filepath.Clean(name))
 		entitlements[name] = c.path(file)
-		if !slices.ContainsFunc(list, func(n nested) bool { return n.name == name }) {
+		if !slices.ContainsFunc(list, func(n nested) bool { return !n.frameworks && n.name == name }) {
 			unknown = append(unknown, name)
 		}
 	}
@@ -1044,12 +1093,15 @@ func signNestedCode(c *Config, app, identity string, production bool) error {
 
 	var signed []nested
 	for _, n := range list {
-		ent := entitlements[n.name]
+		var ent string
+		if !n.frameworks {
+			ent = entitlements[n.name]
+		}
 		if keepsSignatures(identity, production) && ent == "" {
 			switch {
 			case !n.bundle && n.signed:
 				continue
-			case n.bundle && !inside(n.name, signed):
+			case n.bundle && !inside(n, signed):
 				if exec.Command("codesign", "--verify", n.path).Run() == nil {
 					continue
 				}
